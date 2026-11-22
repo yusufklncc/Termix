@@ -718,6 +718,12 @@ eklentisine. API 1 eklentisi artık hiç çalışmıyor; bizimkiler taşındı.
 - [x] Canlıda bulunup çözüldü: Pangolin çerezsiz çerçeve isteklerini 401'le
       kesiyordu → `/plugin-assets/*`, `/plugin-api/*`, `/plugin-ws/*` için
       kimlik doğrulamayı atlayan kurallar (öncelik 1-3)
+- [x] Canlıda bulunup düzeltildi (`26.11.3-rdp.46`, kullanıcı doğruladı):
+      "Prioritize H.264/AVC 444" açık bir Windows'ta pencere izleri, bloklar,
+      koyu renkler. AVC444'ün ek (renk) görüntüsü tek H.264 dizisinin parçası
+      ve köprü onu atıyordu → `AVCX` ile çözülüyor, çizilmiyor
+- [x] Canlıda bulunup düzeltildi: sekme değiştirince Direct RDP/desktop-stream
+      oturumu baştan açılıyordu (`getWsTarget` efekt bağımlılığı)
 - [ ] Gerçek donanımda kalanlar: Direct RDP jump host ve VPN üzerinden,
       VPN arkasındaki host'un durum noktası, Direct RDP oturum kaydı,
       Desktop Stream alanlarının düzenleyicide görünmesi

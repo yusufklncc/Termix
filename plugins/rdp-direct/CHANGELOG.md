@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0
+
+### Changed
+
+- Hosts that draw without H.264, which is most servers, are faster and use
+  much less bandwidth. Every update went out twice; now it goes once, only the
+  parts that differ from what the browser shows are sent, and a scroll or a
+  dragged window the server describes as a copy is carried out by the browser.
+  Large updates are paced at 60 a second instead of 20, and slow down when the
+  browser falls behind. Needs the matching bridge image; an older one keeps
+  working as before.
+- The notice about a host without H.264 says what it means in practice and can
+  be turned off for good.
+
 ## 1.1.3
 
 ### Fixed

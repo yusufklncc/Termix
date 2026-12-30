@@ -14,6 +14,7 @@ import {
   codecFromSps,
   isForeignFrameSize,
   rectHasArea,
+  parseCopyRect,
   parseRectHeader,
   RECT_HEADER_BYTES,
   BYTES_PER_PIXEL,
@@ -27,6 +28,7 @@ type InboundMessage =
   | { type: "avcx"; payload: ArrayBuffer }
   | { type: "rect"; payload: ArrayBuffer }
   | { type: "rectw"; payload: ArrayBuffer }
+  | { type: "copy"; payload: ArrayBuffer }
   | { type: "reset" }
   | { type: "close" };
 
@@ -282,8 +284,12 @@ function paint(frame: VideoFrame) {
  *
  * Decoding an image is asynchronous, so an encoded region cannot simply be
  * painted where it arrives -- a later small update could overtake an earlier
- * large one and leave the older pixels on top. Chaining keeps them in order,
- * and a raw region joins the same chain rather than jumping it.
+ * large one and leave the older pixels on top. Chaining the painting keeps
+ * them in order, and a raw region joins the same chain rather than jumping it.
+ * So does a copy, which moves whatever the regions before it left behind.
+ *
+ * Only the painting waits its turn. Decoding starts on arrival, so several
+ * regions of one update are decoded side by side.
  *
  * Ordering against video frames is not a concern: the two never cover the same
  * pixels. What the server encodes never reaches the bridge's own surface, so
@@ -292,17 +298,13 @@ function paint(frame: VideoFrame) {
  */
 let regionQueue: Promise<void> = Promise.resolve();
 
-function enqueueRegion(payload: ArrayBuffer, deflated: boolean) {
-  regionQueue = regionQueue
-    .then(() => paintRegion(payload, deflated))
-    .catch((error) => {
-      console.warn(`[rdp-direct] could not paint a region: ${error}`);
-    });
+function enqueue(paintNext: () => void | Promise<void>) {
+  regionQueue = regionQueue.then(paintNext).catch((error) => {
+    console.warn(`[rdp-direct] could not paint a region: ${error}`);
+  });
 }
 
-async function paintRegion(payload: ArrayBuffer, encoded: boolean) {
-  if (!ctx) return;
-
+function enqueueRegion(payload: ArrayBuffer, encoded: boolean) {
   const header = parseRectHeader(
     new DataView(payload),
     payload.byteLength,
@@ -320,11 +322,19 @@ async function paintRegion(payload: ArrayBuffer, encoded: boolean) {
      * costs no JavaScript per pixel -- and per-pixel JavaScript on a
      * full-screen region is what stopped the tab answering once already.
      */
-    const bitmap = await createImageBitmap(
-      new Blob([payload.slice(RECT_HEADER_BYTES)], { type: "image/webp" }),
+    const decoding = createImageBitmap(
+      new Blob([new Uint8Array(payload, RECT_HEADER_BYTES)], {
+        type: "image/webp",
+      }),
     );
-    ctx.drawImage(bitmap, left, top);
-    bitmap.close();
+    // Reported when its turn comes; until then nobody is listening.
+    decoding.catch(() => {});
+    enqueue(async () => {
+      const bitmap = await decoding;
+      ctx?.drawImage(bitmap, left, top);
+      bitmap.close();
+      decodedCount++;
+    });
   } else {
     // The raw fallback is RGBA, which is what an ImageData holds, so the
     // pixels are wrapped rather than copied.
@@ -333,10 +343,33 @@ async function paintRegion(payload: ArrayBuffer, encoded: boolean) {
       RECT_HEADER_BYTES,
       width * height * BYTES_PER_PIXEL,
     );
-    ctx.putImageData(new ImageData(pixels, width, height), left, top);
+    enqueue(() => {
+      ctx?.putImageData(new ImageData(pixels, width, height), left, top);
+      decodedCount++;
+    });
   }
+}
 
-  decodedCount++;
+/** Moves pixels the canvas already shows. The source and target may overlap. */
+function enqueueCopy(payload: ArrayBuffer) {
+  const copy = parseCopyRect(new DataView(payload), payload.byteLength);
+  if (!copy) return;
+  const { sourceX, sourceY, width, height, targetX, targetY } = copy;
+  enqueue(() => {
+    if (!ctx || !canvas) return;
+    ctx.drawImage(
+      canvas,
+      sourceX,
+      sourceY,
+      width,
+      height,
+      targetX,
+      targetY,
+      width,
+      height,
+    );
+    decodedCount++;
+  });
 }
 
 let statsAt = 0;
@@ -554,6 +587,11 @@ self.onmessage = async (event: MessageEvent<InboundMessage>) => {
     case "rect":
     case "rectw": {
       enqueueRegion(message.payload, message.type === "rectw");
+      break;
+    }
+
+    case "copy": {
+      enqueueCopy(message.payload);
       break;
     }
 

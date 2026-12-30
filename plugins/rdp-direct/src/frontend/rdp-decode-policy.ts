@@ -205,3 +205,29 @@ export function parseRectHeader(
 /** surfaceId, left, top, width, height -- five u16s ahead of the pixels. */
 export const RECT_HEADER_BYTES = 10;
 export const BYTES_PER_PIXEL = 4;
+
+/** Where a copy takes pixels from and puts them, or null if it cannot be one. */
+export function parseCopyRect(
+  view: DataView,
+  byteLength: number,
+): {
+  sourceX: number;
+  sourceY: number;
+  width: number;
+  height: number;
+  targetX: number;
+  targetY: number;
+} | null {
+  if (byteLength < 12) return null;
+  const width = view.getUint16(4, true);
+  const height = view.getUint16(6, true);
+  if (width === 0 || height === 0) return null;
+  return {
+    sourceX: view.getUint16(0, true),
+    sourceY: view.getUint16(2, true),
+    width,
+    height,
+    targetX: view.getUint16(8, true),
+    targetY: view.getUint16(10, true),
+  };
+}

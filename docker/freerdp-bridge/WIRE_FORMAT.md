@@ -32,6 +32,8 @@ Bütün sayısal alanlar **little-endian**.
 | `CURD` | boş                                                          | Varsayılan imlece dön                       |
 | `CLIP` | UTF-8 metin                                                  | Pano — **çift yönlü**                       |
 | `RECT` | aşağıya bak                                                  | Decode edilmiş ham bölge (H.264 olmayan)    |
+| `RECW` | aşağıya bak                                                  | Aynı bölge, WebP olarak                     |
+| `CPYR` | aşağıya bak                                                  | Ekrandaki pikselleri taşı                   |
 | `WARN` | ASCII kod                                                    | Oturumu öldürmeyen uyarı                    |
 | `ERRR` | UTF-8 metin                                                  | Hata                                        |
 | `BYE ` | `u32 reason`                                                 | Oturum kapandı                              |
@@ -87,9 +89,13 @@ yalnızca `AVCX`.
   "width": 1920,
   "height": 1080,
   "ignoreCert": true,
-  "security": "any"
+  "security": "any",
+  "copyRects": true
 }
 ```
+
+`copyRects`, tarayıcının `CPYR` bildiğini söyler. Yoksa köprü onu hiç göndermez:
+çerçeveyi atlayan bir tarayıcı o andan sonra yanlış ekran gösterirdi.
 
 Kimlik bilgileri yalnızca Termix backend'inden köprüye gider; tarayıcı bunları
 hiç görmez.
@@ -123,6 +129,14 @@ akışı yavaşlatır. Tarayıcı decode ettiği kareyi onayladığında Termix 
 köprüye geçirir, köprü de RDP sunucusuna `RDPGFX_FRAME_ACKNOWLEDGE` yollar.
 Bu aynı zamanda doğal bir geri basınç mekanizması: tarayıcı yetişemezse
 onaylar gecikir ve sunucu kendiliğinden yavaşlar.
+
+Yukarısı niyetti; gerçekte sunucunun karelerini FreeRDP'nin kendisi onaylıyor ve
+bu kareler için gelen `FACK` köprüde kullanılmıyor. Geri basınç **bölge
+gönderiminde** çalışıyor: köprü her büyük gönderimin ardından en üst biti 1 olan
+kendi `FEND`'ini yolluyor, tarayıcı onu da onaylıyor. Yanıtsız gönderim sayısı
+3'e ulaşınca köprü bekletiyor; bekleyen değişiklikler birleşiyor, yani yavaş
+hatta her ara durum gecikerek değil, daha az sayıda ama güncel durum gidiyor.
+500 ms içinde yanıt gelmezse beklemeden devam ediyor.
 
 ## `CLIP` — pano
 
@@ -282,14 +296,38 @@ sunuyor. Açık değilse masaüstünün tamamı ClearCodec ve progressive ile
 çiziliyor; yalnızca H.264 taşıyan bir pass-through böyle bir oturumda **siyah
 ekran** gösterir — üstelik bağlantı, girdi ve pano çalışıyorken.
 
-Bu yüzden H.264 olmayan komutlar GDI'ye decode ettirilip decode edilmiş bölge
-ham piksel olarak gönderiliyor. **Pahalı yol budur** — H.264 rotası tam da
-bundan kaçınmak için var — dolayısıyla bir yedek, tasarım değil. H.264 GDI'ye
-hiç uğramıyor.
+Bu yüzden H.264 olmayan komutlar GDI'ye decode ettiriliyor ve **değişen** bölge
+WebP olarak gönderiliyor. H.264 GDI'ye hiç uğramıyor.
 
-Ham gönderiliyor, yeniden encode edilmiyor: sıkıştırmak guacd'nin tasarımı ve
-guacd'nin maliyeti olurdu. Bunun yerine arayüz kullanıcıya politikayı açmasını
-öneren kapatılabilir bir bildirim gösteriyor.
+Değişen, GDI'nin "dokundum" dediği yer değil: köprü tarayıcının ekranında ne
+olduğunun bir kopyasını tutuyor, dokunulan bölgeyi 32 piksellik karolar hâlinde
+onunla karşılaştırıyor ve yalnızca farklı karoları yolluyor. Tarayıcının kendisi
+H.264 çizdiği bir oturumda bu kopya geçerli olmaz (köprüde o pikseller yok), o
+yüzden orada karşılaştırma ve `CPYR` kapalı.
+
+Bölgeler yalnızca kare sonunda gönderiliyor. 2026-12'ye kadar her ClearCodec
+komutu bir de kendi dikdörtgeniyle hemen gidiyordu, yani her şey iki kez.
+
+## `CPYR` — ekrandaki pikselleri taşı
+
+```
+u16 sourceX, u16 sourceY
+u16 width, u16 height
+u16 targetX, u16 targetY
+```
+
+Sunucu kaydırmayı ve sürüklenen pencereyi "şu pikseller şuraya" diye anlatıyor
+(`SurfaceToSurface`). Bu 12 bayt aynı işi tarayıcıya yaptırıyor; arkasından
+yalnızca açığa çıkan şerit resim olarak geliyor. Kaynak ve hedef üst üste
+binebilir. Bölgelerle aynı sıraya girer: kendinden öncekiler çizilmeden
+çalışırsa yanlış pikselleri taşır.
+
+Köprü aynı taşımayı kendi kopyasına da uyguluyor, yani tarayıcıda o an ne
+olduğunun önemi yok: ikisi aynı kaldığı sürece kalan fark bulunup gönderiliyor.
+
+`test/fallback-test.c` bunu sınıyor: köprünün gerçek kodunu çalıştırıp çıkan
+veriden ekranı yeniden kuruyor ve sunucunun çizdiğiyle piksel piksel
+karşılaştırıyor.
 
 ## `WARN` — ölümcül olmayan uyarı
 

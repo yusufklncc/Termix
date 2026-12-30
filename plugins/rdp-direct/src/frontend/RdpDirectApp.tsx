@@ -47,6 +47,29 @@ function Connecting({ message }: { message: string }) {
   );
 }
 
+/*
+ * Hosts without H.264 are the ordinary case for a server, and the setting that
+ * changes it is not the viewer's to make on most of them. So the notice about
+ * it is worth reading once, not at every session. Kept per browser.
+ */
+const HIDE_NO_H264_KEY = "termix-rdp-direct-hide-no-h264";
+
+function isNoH264Hidden(): boolean {
+  try {
+    return localStorage.getItem(HIDE_NO_H264_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function hideNoH264(): void {
+  try {
+    localStorage.setItem(HIDE_NO_H264_KEY, "1");
+  } catch {
+    // Storage can be blocked; the notice is then dismissed for this session.
+  }
+}
+
 interface Notice {
   key: string;
   text: string;
@@ -258,8 +281,18 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
       shortcutsEscape
         ? { key: "shortcuts", text: t("rdpDirect.shortcutsEscapeNotice") }
         : null,
-      noticeCode === "no-h264"
-        ? { key: "no-h264", text: t("rdpDirect.noH264") }
+      noticeCode === "no-h264" && !isNoH264Hidden()
+        ? {
+            key: "no-h264",
+            text: t("rdpDirect.noH264"),
+            action: {
+              label: t("rdpDirect.dontShowAgain"),
+              run: () => {
+                hideNoH264();
+                dismiss("no-h264");
+              },
+            },
+          }
         : null,
       noticeCode === "server-decode"
         ? { key: "server-decode", text: t("rdpDirect.serverDecode") }

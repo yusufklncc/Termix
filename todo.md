@@ -782,3 +782,23 @@ Bütün denetimler testlab'de (10.77.20.145) koştu, WSL'de değil.
 - [x] Tarayıcıda: ilk kurulum, host düzenleyici (Direct RDP, VPN), VPN sayfası
 - [ ] Gerçek donanımda denenmedi: Windows'a Direct RDP, gerçek VPN
 - [ ] Görsel: düzenleyicide VPN satırı öbür satırlardan biraz solda başlıyor
+
+## Faz 16 — H.264'süz hostlarda hız (dal `feat/rdp-fallback-speed`, 2026-12-30)
+
+TİM sunucularının (Server 2016 dönemi, GFX 10.2) hiçbiri H.264 göndermiyor ve
+politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla üretir.
+
+- [x] Her ClearCodec güncellemesi iki kez gidiyordu → yalnız kare sonunda
+- [x] Köprü tarayıcı ekranının kopyasını tutuyor, yalnız değişen karolar gidiyor
+- [x] `CPYR`: sunucunun kopyalama komutu tarayıcıda uygulanıyor
+- [x] 50 ms sınırı → 16 ms, `FACK` ile gerçek geri basınç (`BRIDGE_FLUSH_MS`)
+- [x] Bölge çözme paralel, çizim sırası sabit
+- [x] Bildirim yumuşadı, "Don't show again"
+- [x] Ölçüm: `docker/freerdp-bridge/test/fallback-test.c` (1080p, yapay sahne):
+      kopyalı kaydırma 5,7 MB → 0,6 MB ve 18 → 5 ms; tam yenilenen kaydırma
+      19 → 10,7 MB ve 61 → ~21 ms; pencere taşıma 980 → 235 KB; değişmeyen
+      yenileme 2,2 MB → 0. Gerçek xrdp'de görüntü doğru, aynı hızda veri aynı,
+      16 ms'de 1,5 kat veri karşılığı daha çok kare
+- [ ] Gerçek Windows: `copies N of M forwarded` satırına bak. M sıfırsa sunucu
+      kopyalama komutu göndermiyor demektir; o zaman köprünün kaydırmayı
+      kendisinin bulması gerekir

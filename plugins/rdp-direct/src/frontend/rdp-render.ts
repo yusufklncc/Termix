@@ -134,6 +134,11 @@ export function createRdpRenderer({
           transfer("rectw", frame.payload);
           return true;
 
+        // Pixels already on the canvas that moved: a scroll, a dragged window.
+        case "CPYR":
+          transfer("copy", frame.payload);
+          return true;
+
         case "CURS":
           applyCursor(frame.payload);
           return true;

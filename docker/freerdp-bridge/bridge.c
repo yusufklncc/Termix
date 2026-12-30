@@ -80,9 +80,31 @@
  * do not threaten only adds latency. So the clock applies above a budget and
  * not below it.
  */
-#define FALLBACK_FLUSH_MS 50u
+#define FALLBACK_FLUSH_MS 16u
 #define FLUSH_NOW_BYTES (192u * 1024u)
 #define MAX_TRACKED_SURFACES 8u
+
+/*
+ * How far ahead of the browser the fallback may run.
+ *
+ * The clock alone assumes the link keeps up. When it does not, everything sent
+ * queues somewhere between here and the tab, and the viewer watches the past.
+ * So each large flush is followed by a FEND of this side's own, which the
+ * browser acknowledges like any other, and only this many may be unanswered.
+ * What is held back keeps coalescing, so a slow link gets fewer, later states
+ * rather than all of them late.
+ *
+ * A client that never answers -- a recording has none -- must not stop the
+ * picture, so an unanswered flush counts for a limited time only.
+ */
+#define MAX_FLUSHES_IN_FLIGHT 3u
+#define FLUSH_ACK_TIMEOUT_MS 500u
+#define FLUSH_FRAME_BIT 0x80000000u
+
+/* The unit in which a dirty region is compared with what the browser shows. */
+#define DIFF_TILE 32u
+/* A copy smaller than this is not worth a frame of its own. */
+#define MIN_COPY_PIXELS 4096u
 
 typedef struct
 {
@@ -142,6 +164,40 @@ typedef struct
 	/* What the fallback still owes the viewer, and when it last paid. */
 	pendingSurface pending[MAX_TRACKED_SURFACES];
 	UINT64 lastFlushTick;
+	/* Large flushes sent, and the newest one the browser answered. The second
+	 * is written by the reader thread. */
+	UINT32 flushSeq;
+	UINT32 flushAcked;
+	/* Pending regions, the shadow and the surfaces they are read from are used
+	 * by the graphics channel's thread and by the session loop. */
+	pthread_mutex_t paintLock;
+
+	/*
+	 * What the browser's canvas shows, as RGBA.
+	 *
+	 * Windows repaints far more than changes: a list that scrolled by a line,
+	 * a progressive pass over a region that was already right. Comparing with
+	 * what was last sent is what tells the two apart. Zeroed is a cleared
+	 * canvas, and no desktop pixel is transparent, so a fresh one differs from
+	 * everything.
+	 *
+	 * Meaningless once the browser paints H.264 itself: this side has no
+	 * pixels for those. diffing() is what says whether it may be used.
+	 */
+	BYTE* shadow;
+	UINT32 shadowWidth;
+	UINT32 shadowHeight;
+	/* Scratch for the region being compared. */
+	BYTE* scratch;
+	size_t scratchSize;
+	/* FALLBACK_FLUSH_MS, or what BRIDGE_FLUSH_MS asks for instead. */
+	UINT32 flushMs;
+	/* Whether this browser understands CPYR. */
+	BOOL copyRects;
+	BOOL avcSeen;
+	UINT32 copiesSent;
+	UINT32 copiesOffered;
+	UINT64 unchangedBytes;
 	/* Set when the browser reports it cannot decode this stream. From then on
 	 * the GDI decodes everything and pixels are sent instead. */
 	BOOL serverDecode;
@@ -356,8 +412,13 @@ static void log_codec_mix(termixContext* ctx)
 	if (ctx->audioBytes)
 		fprintf(stderr, "[%s] audio: %lluKB\n", TAG,
 		        (unsigned long long)(ctx->audioBytes / 1024u));
-	fprintf(stderr, "[%s] regions: %u lossless, %u as pictures\n", TAG,
-	        ctx->rectsSent - ctx->rectsLossy, ctx->rectsLossy);
+	fprintf(stderr,
+	        "[%s] regions: %u lossless, %u as pictures; unchanged %lluKB skipped; "
+	        "copies %u of %u forwarded; %u flushes unanswered\n",
+	        TAG, ctx->rectsSent - ctx->rectsLossy, ctx->rectsLossy,
+	        (unsigned long long)(ctx->unchangedBytes / 1024u), ctx->copiesSent,
+	        ctx->copiesOffered,
+	        ctx->flushSeq - __atomic_load_n(&ctx->flushAcked, __ATOMIC_ACQUIRE));
 	fprintf(stderr, "[%s] wire: avc=%lluKB rects=%lluKB (raw %lluKB, %.1fx)\n", TAG,
 	        (unsigned long long)(ctx->avcBytes / 1024u),
 	        (unsigned long long)(ctx->rectBytesSent / 1024u),
@@ -398,6 +459,8 @@ static pcRdpgfxMapSurfaceToOutput gdi_MapSurfaceToOutputFn = NULL;
 static pcRdpgfxStartFrame gdi_StartFrameFn = NULL;
 static pcRdpgfxEndFrame gdi_EndFrameFn = NULL;
 static pcRdpgfxSurfaceCommand gdi_SurfaceCommandFn = NULL;
+static pcRdpgfxSurfaceToSurface gdi_SurfaceToSurfaceFn = NULL;
+static pcRdpgfxUpdateSurfaces gdi_UpdateSurfacesFn = NULL;
 
 /* What the pending region would cost as raw pixels, which is what decides
  * whether it can go straight out or has to wait for the clock. */
@@ -430,8 +493,28 @@ static BOOL has_pending_regions(const termixContext* ctx)
 	return FALSE;
 }
 
+/*
+ * Both locks a flush needs, always in this order: the GDI already holds its
+ * own when it reports what changed, so taking ours first could leave the
+ * channel's thread and the session loop waiting for each other.
+ */
+static void paint_lock(termixContext* ctx, RdpgfxClientContext* gfx)
+{
+	if (gfx)
+		EnterCriticalSection(&gfx->mux);
+	pthread_mutex_lock(&ctx->paintLock);
+}
+
+static void paint_unlock(termixContext* ctx, RdpgfxClientContext* gfx)
+{
+	pthread_mutex_unlock(&ctx->paintLock);
+	if (gfx)
+		LeaveCriticalSection(&gfx->mux);
+}
+
 static UINT64 pending_bytes(const termixContext* ctx);
 static BOOL has_pending_regions(const termixContext* ctx);
+static void shadow_reset(termixContext* ctx, UINT32 width, UINT32 height);
 static void accumulate_invalid_regions(termixContext* ctx, RdpgfxClientContext* gfx);
 static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx);
 
@@ -506,8 +589,10 @@ static UINT tx_EndFrame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* pd
 	if (ctx)
 	{
 		/* Before the GDI, which clears the invalid region as it paints. */
+		paint_lock(ctx, gfx);
 		accumulate_invalid_regions(ctx, gfx);
 		flush_pending_regions(ctx, gfx);
+		paint_unlock(ctx, gfx);
 
 		BYTE payload[4];
 		put_u32(payload, pdu->frameId);
@@ -601,6 +686,8 @@ static UINT send_avc_frame(termixContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd
 		}
 	}
 
+	ctx->avcSeen = TRUE;
+
 	/* Only pictures count as frames: the fps line is what the viewer sees. */
 	if (magic[3] == 'F')
 		ctx->frameCount++;
@@ -650,7 +737,7 @@ static UINT send_avc_frame(termixContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd
  * only thing it is ever applied to. */
 #define PICTURE_QUALITY 90u
 
-static BOOL region_is_picture(const BYTE* rgba, UINT32 width, UINT32 height)
+static BOOL region_is_picture(const BYTE* rgba, size_t stride, UINT32 width, UINT32 height)
 {
 	const UINT32 pixels = width * height;
 
@@ -669,7 +756,7 @@ static BOOL region_is_picture(const BYTE* rgba, UINT32 width, UINT32 height)
 	UINT32 sampled = 0;
 	for (UINT32 i = 0; i < pixels; i += step)
 	{
-		const size_t at = (size_t)i * 4u;
+		const size_t at = (size_t)(i / width) * stride + (size_t)(i % width) * 4u;
 		const UINT32 key =
 		    ((UINT32)rgba[at] << 16) | ((UINT32)rgba[at + 1] << 8) | (UINT32)rgba[at + 2];
 
@@ -982,59 +1069,27 @@ void termix_audio_sink(const void* pcm, size_t bytes, unsigned rate, unsigned ch
 	wire_send_parts(ctx, "SNDA", header, sizeof(header), pcm, bytes);
 }
 
-static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT16 surfaceId,
-                              UINT32 rectLeft, UINT32 rectTop, UINT32 rectRight,
-                              UINT32 rectBottom)
+/*
+ * Sends one region of a picture this side holds as RGBA.
+ *
+ * RGBA because that is what an ImageData holds: any other order would make the
+ * browser swap channels for every pixel in a JavaScript loop, in the worker
+ * that also has to paint it.
+ */
+static UINT send_pixels(termixContext* ctx, UINT16 surfaceId, UINT32 left, UINT32 top,
+                        UINT32 width, UINT32 height, const BYTE* pixels, size_t stride)
 {
-	if (!gfx->GetSurfaceData)
-		return CHANNEL_RC_OK;
-
-	const gdiGfxSurface* surface =
-	    (const gdiGfxSurface*)gfx->GetSurfaceData(gfx, surfaceId);
-	if (!surface || !surface->data)
-		return CHANNEL_RC_OK;
-
-	/* Clamp to the surface: a command may name a region larger than what was
-	 * actually allocated, and reading past the buffer would be a crash. */
-	const UINT32 left = rectLeft < surface->width ? rectLeft : surface->width;
-	const UINT32 top = rectTop < surface->height ? rectTop : surface->height;
-	const UINT32 right = rectRight < surface->width ? rectRight : surface->width;
-	const UINT32 bottom = rectBottom < surface->height ? rectBottom : surface->height;
-	if (right <= left || bottom <= top)
-		return CHANNEL_RC_OK;
-
-	const UINT32 width = right - left;
-	const UINT32 height = bottom - top;
 	const size_t bytes = (size_t)width * height * 4u;
 	const size_t total = 10 + bytes;
 	if (total > MAX_FRAME_PAYLOAD)
 		return CHANNEL_RC_OK;
 
-	BYTE* payload = (BYTE*)malloc(total);
-	if (!payload)
-		return CHANNEL_RC_NO_MEMORY;
-
-	put_u16(payload, surfaceId);
-	put_u16(payload + 2, (UINT16)left);
-	put_u16(payload + 4, (UINT16)top);
-	put_u16(payload + 6, (UINT16)width);
-	put_u16(payload + 8, (UINT16)height);
-
-	/*
-	 * RGBA, which is what an ImageData holds.
-	 *
-	 * Sending the surface's own byte order instead would make the browser swap
-	 * channels for every pixel in a JavaScript loop -- four million writes for
-	 * a full-screen update, in the worker that also has to paint it. Here it is
-	 * one call into the library's optimised converter.
-	 */
-	if (!freerdp_image_copy_no_overlap(payload + 10, PIXEL_FORMAT_RGBA32, width * 4u, 0, 0, width,
-	                                   height, surface->data, surface->format, surface->scanline,
-	                                   left, top, NULL, FREERDP_FLIP_NONE))
-	{
-		free(payload);
-		return CHANNEL_RC_OK;
-	}
+	BYTE header[10];
+	put_u16(header, surfaceId);
+	put_u16(header + 2, (UINT16)left);
+	put_u16(header + 4, (UINT16)top);
+	put_u16(header + 6, (UINT16)width);
+	put_u16(header + 8, (UINT16)height);
 
 	ctx->rectsSent++;
 	ctx->rectBytesRaw += total;
@@ -1065,7 +1120,8 @@ static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT
 			put_u16(geometry, (UINT16)width);
 			put_u16(geometry + 2, (UINT16)height);
 			fwrite(geometry, 1, sizeof(geometry), dump);
-			fwrite(payload + 10, 1, bytes, dump);
+			for (UINT32 y = 0; y < height; y++)
+				fwrite(pixels + y * stride, 4u, width, dump);
 		}
 	}
 
@@ -1107,7 +1163,7 @@ static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT
 	if (WebPConfigInit(&config) && WebPPictureInit(&picture))
 	{
 		const BOOL asPicture =
-		    !ctx->losslessOnly && region_is_picture(payload + 10, width, height);
+		    !ctx->losslessOnly && region_is_picture(pixels, stride, width, height);
 
 		if (ctx->rectQuality > 0 || asPicture)
 		{
@@ -1131,7 +1187,7 @@ static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT
 		picture.writer = WebPMemoryWrite;
 		picture.custom_ptr = &writer;
 
-		if (WebPPictureImportRGBA(&picture, payload + 10, (int)(width * 4u)) &&
+		if (WebPPictureImportRGBA(&picture, pixels, (int)stride) &&
 		    WebPEncode(&config, &picture))
 		{
 			encoded = writer.mem;
@@ -1142,20 +1198,330 @@ static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT
 
 	if (encoded && encodedSize > 0 && encodedSize + 10 < total)
 	{
-		BYTE header[10];
-		memcpy(header, payload, sizeof(header));
 		ctx->rectBytesSent += 10 + encodedSize;
 		wire_send_parts(ctx, "RECW", header, sizeof(header), encoded, encodedSize);
 	}
 	else
 	{
-		ctx->rectBytesSent += total;
-		wire_send(ctx, "RECT", payload, (UINT32)total);
+		BYTE* packed = (BYTE*)malloc(bytes);
+		if (packed)
+		{
+			for (UINT32 y = 0; y < height; y++)
+				memcpy(packed + (size_t)y * width * 4u, pixels + y * stride, (size_t)width * 4u);
+			ctx->rectBytesSent += total;
+			wire_send_parts(ctx, "RECT", header, sizeof(header), packed, bytes);
+			free(packed);
+		}
 	}
 
 	WebPMemoryWriterClear(&writer);
-	free(payload);
 	return CHANNEL_RC_OK;
+}
+
+/* Whether the shadow describes the canvas. It does until the browser paints
+ * video of its own, and again once it has said it cannot. */
+static BOOL diffing(const termixContext* ctx)
+{
+	return ctx->shadow && (!ctx->avcSeen || ctx->serverDecode);
+}
+
+/* Starts over from a cleared canvas. The caller holds paintLock. */
+static void shadow_reset(termixContext* ctx, UINT32 width, UINT32 height)
+{
+	if (!ctx->shadow || width != ctx->shadowWidth || height != ctx->shadowHeight)
+	{
+		free(ctx->shadow);
+		ctx->shadow = (BYTE*)calloc((size_t)width * height, 4u);
+		ctx->shadowWidth = ctx->shadow ? width : 0;
+		ctx->shadowHeight = ctx->shadow ? height : 0;
+		return;
+	}
+	memset(ctx->shadow, 0, (size_t)width * height * 4u);
+}
+
+/* Takes a rect of the scratch into the shadow and sends it from there. */
+static void commit_rect(termixContext* ctx, UINT16 surfaceId, UINT32 originX, UINT32 originY,
+                        size_t scratchStride, UINT32 x, UINT32 y, UINT32 width, UINT32 height)
+{
+	const size_t stride = (size_t)ctx->shadowWidth * 4u;
+	BYTE* target = ctx->shadow + (size_t)(originY + y) * stride + (size_t)(originX + x) * 4u;
+	for (UINT32 row = 0; row < height; row++)
+		memcpy(target + row * stride,
+		       ctx->scratch + (size_t)(y + row) * scratchStride + (size_t)x * 4u,
+		       (size_t)width * 4u);
+	send_pixels(ctx, surfaceId, originX + x, originY + y, width, height, target, stride);
+}
+
+/*
+ * Sends the parts of a dirty region that differ from what the browser shows.
+ *
+ * Compared in tiles, and runs of changed tiles are joined: first along a row,
+ * then with the row above when it changed in exactly the same places. One
+ * larger picture both compresses better and costs less to decode than many
+ * small ones.
+ */
+static void send_changed(termixContext* ctx, UINT16 surfaceId, UINT32 left, UINT32 top,
+                         UINT32 width, UINT32 height)
+{
+	const size_t scratchStride = (size_t)width * 4u;
+	const size_t shadowStride = (size_t)ctx->shadowWidth * 4u;
+	const UINT32 columns = (width + DIFF_TILE - 1u) / DIFF_TILE;
+
+	BYTE* changed = (BYTE*)calloc(columns, 2u);
+	if (!changed)
+	{
+		commit_rect(ctx, surfaceId, left, top, scratchStride, 0, 0, width, height);
+		return;
+	}
+	BYTE* open = changed + columns; /* the row pattern of the band being grown */
+	UINT32 bandTop = 0;
+	BOOL bandOpen = FALSE;
+
+	for (UINT32 y = 0;; y += DIFF_TILE)
+	{
+		const BOOL end = y >= height;
+		BOOL any = FALSE;
+		memset(changed, 0, columns);
+		if (!end)
+		{
+			const UINT32 rows = height - y < DIFF_TILE ? height - y : DIFF_TILE;
+			for (UINT32 c = 0; c < columns; c++)
+			{
+				const UINT32 x = c * DIFF_TILE;
+				const size_t span = (size_t)(width - x < DIFF_TILE ? width - x : DIFF_TILE) * 4u;
+				for (UINT32 row = y; row < y + rows; row++)
+				{
+					if (memcmp(ctx->scratch + row * scratchStride + (size_t)x * 4u,
+					           ctx->shadow + (size_t)(top + row) * shadowStride +
+					               (size_t)(left + x) * 4u,
+					           span) != 0)
+					{
+						changed[c] = 1;
+						any = TRUE;
+						break;
+					}
+				}
+				if (!changed[c])
+					ctx->unchangedBytes += span * rows;
+			}
+		}
+
+		if (bandOpen && (end || !any || memcmp(changed, open, columns) != 0))
+		{
+			const UINT32 bandHeight = (y < height ? y : height) - bandTop;
+			for (UINT32 c = 0; c < columns; c++)
+			{
+				if (!open[c])
+					continue;
+				UINT32 last = c;
+				while (last + 1u < columns && open[last + 1u])
+					last++;
+				const UINT32 x = c * DIFF_TILE;
+				const UINT32 right = (last + 1u) * DIFF_TILE < width ? (last + 1u) * DIFF_TILE : width;
+				commit_rect(ctx, surfaceId, left, top, scratchStride, x, bandTop, right - x,
+				            bandHeight);
+				c = last;
+			}
+			bandOpen = FALSE;
+		}
+		if (end)
+			break;
+		if (any && !bandOpen)
+		{
+			memcpy(open, changed, columns);
+			bandTop = y;
+			bandOpen = TRUE;
+		}
+	}
+	free(changed);
+}
+
+/*
+ * What nearly every surface holds, turned into what a browser wants.
+ *
+ * The library's converter works for every pair of formats and pays for that
+ * per pixel: comparing a full screen that had not changed took 20 ms, nearly
+ * all of it there. This is one word per pixel, which the compiler vectorises
+ * when it is allowed to.
+ */
+__attribute__((optimize("O3"))) static void bgrx_row_to_rgba(BYTE* restrict to,
+                                                             const BYTE* restrict from,
+                                                             UINT32 width)
+{
+	for (UINT32 x = 0; x < width; x++)
+	{
+		UINT32 v;
+		memcpy(&v, from + (size_t)x * 4u, 4);
+		v = 0xFF000000u | ((v & 0xFFu) << 16) | (v & 0xFF00u) | ((v >> 16) & 0xFFu);
+		memcpy(to + (size_t)x * 4u, &v, 4);
+	}
+}
+
+/* The caller holds both locks: the session loop flushes too, and a surface may
+ * be deleted by the channel's thread meanwhile. */
+static UINT send_surface_rect(termixContext* ctx, RdpgfxClientContext* gfx, UINT16 surfaceId,
+                              UINT32 rectLeft, UINT32 rectTop, UINT32 rectRight,
+                              UINT32 rectBottom)
+{
+	if (!gfx->GetSurfaceData)
+		return CHANNEL_RC_OK;
+
+	const gdiGfxSurface* surface =
+	    (const gdiGfxSurface*)gfx->GetSurfaceData(gfx, surfaceId);
+	if (!surface || !surface->data)
+		return CHANNEL_RC_OK;
+
+	/* Clamp to the surface: a command may name a region larger than what was
+	 * actually allocated, and reading past the buffer would be a crash. */
+	UINT32 maxRight = surface->width;
+	UINT32 maxBottom = surface->height;
+	const BOOL diff = diffing(ctx);
+	if (diff)
+	{
+		/* Surfaces are padded past the desktop, and so past the canvas. */
+		if (maxRight > ctx->shadowWidth)
+			maxRight = ctx->shadowWidth;
+		if (maxBottom > ctx->shadowHeight)
+			maxBottom = ctx->shadowHeight;
+	}
+	const UINT32 left = rectLeft < maxRight ? rectLeft : maxRight;
+	const UINT32 top = rectTop < maxBottom ? rectTop : maxBottom;
+	const UINT32 right = rectRight < maxRight ? rectRight : maxRight;
+	const UINT32 bottom = rectBottom < maxBottom ? rectBottom : maxBottom;
+	if (right <= left || bottom <= top)
+		return CHANNEL_RC_OK;
+
+	const UINT32 width = right - left;
+	const UINT32 height = bottom - top;
+	const size_t bytes = (size_t)width * height * 4u;
+	if (bytes > ctx->scratchSize)
+	{
+		BYTE* grown = (BYTE*)realloc(ctx->scratch, bytes);
+		if (!grown)
+			return CHANNEL_RC_NO_MEMORY;
+		ctx->scratch = grown;
+		ctx->scratchSize = bytes;
+	}
+
+	/* A desktop is opaque either way. An alpha the server left at zero would
+	 * make the encoder drop the colour under it. */
+	if (surface->format == PIXEL_FORMAT_BGRX32 || surface->format == PIXEL_FORMAT_BGRA32)
+	{
+		for (UINT32 row = 0; row < height; row++)
+			bgrx_row_to_rgba(ctx->scratch + (size_t)row * width * 4u,
+			                 surface->data + (size_t)(top + row) * surface->scanline +
+			                     (size_t)left * 4u,
+			                 width);
+	}
+	else
+	{
+		if (!freerdp_image_copy_no_overlap(ctx->scratch, PIXEL_FORMAT_RGBA32, width * 4u, 0, 0,
+		                                   width, height, surface->data, surface->format,
+		                                   surface->scanline, left, top, NULL, FREERDP_FLIP_NONE))
+			return CHANNEL_RC_OK;
+		for (size_t at = 3; at < bytes; at += 4)
+			ctx->scratch[at] = 0xFF;
+	}
+
+	if (diff)
+		send_changed(ctx, surfaceId, left, top, width, height);
+	else
+		send_pixels(ctx, surfaceId, left, top, width, height, ctx->scratch, (size_t)width * 4u);
+	return CHANNEL_RC_OK;
+}
+
+/* More often is smoother and costs more: every state sent is one that was not
+ * merged into the next. BRIDGE_FLUSH_MS is for a link that is short of
+ * bandwidth rather than of time. */
+static UINT32 flush_interval(const termixContext* ctx)
+{
+	return ctx->flushMs ? ctx->flushMs : FALLBACK_FLUSH_MS;
+}
+
+/* Large flushes the browser has not answered yet, for as long as that means
+ * anything. */
+static BOOL browser_is_behind(const termixContext* ctx, UINT64 now)
+{
+	const UINT32 acked = __atomic_load_n(&ctx->flushAcked, __ATOMIC_ACQUIRE);
+	return ctx->flushSeq - acked >= MAX_FLUSHES_IN_FLIGHT &&
+	       now - ctx->lastFlushTick < FLUSH_ACK_TIMEOUT_MS;
+}
+
+/*
+ * A scroll or a window being dragged: the server says "these pixels moved".
+ *
+ * The GDI carries it out on its own surface and marks the destination dirty,
+ * which alone would send all of it again as a picture. Forwarded, the browser
+ * moves its own pixels and the same move is applied to the shadow, so the
+ * flush that follows finds the destination already right and sends only what
+ * was uncovered.
+ *
+ * Nothing depends on the browser's pixels being current: whatever the canvas
+ * holds, the shadow holds too, and a difference is found and sent.
+ */
+static void forward_copy(termixContext* ctx, const RDPGFX_SURFACE_TO_SURFACE_PDU* pdu)
+{
+	if (!diffing(ctx) || !ctx->copyRects || pdu->surfaceIdSrc != pdu->surfaceIdDest)
+		return;
+
+	const UINT32 srcX = pdu->rectSrc.left;
+	const UINT32 srcY = pdu->rectSrc.top;
+	if (pdu->rectSrc.right <= srcX || pdu->rectSrc.bottom <= srcY)
+		return;
+
+	for (UINT16 i = 0; i < pdu->destPtsCount; i++)
+	{
+		const UINT32 dstX = pdu->destPts[i].x;
+		const UINT32 dstY = pdu->destPts[i].y;
+		const UINT32 farX = srcX > dstX ? srcX : dstX;
+		const UINT32 farY = srcY > dstY ? srcY : dstY;
+		if (farX >= ctx->shadowWidth || farY >= ctx->shadowHeight)
+			continue;
+		UINT32 width = pdu->rectSrc.right - srcX;
+		UINT32 height = pdu->rectSrc.bottom - srcY;
+		if (width > ctx->shadowWidth - farX)
+			width = ctx->shadowWidth - farX;
+		if (height > ctx->shadowHeight - farY)
+			height = ctx->shadowHeight - farY;
+		if (width * height < MIN_COPY_PIXELS)
+			continue;
+
+		ctx->copiesOffered++;
+		if (browser_is_behind(ctx, GetTickCount64()))
+			continue;
+
+		const size_t stride = (size_t)ctx->shadowWidth * 4u;
+		for (UINT32 n = 0; n < height; n++)
+		{
+			/* Away from the overlap, so no row is read after it was written. */
+			const UINT32 row = dstY > srcY ? height - 1u - n : n;
+			memmove(ctx->shadow + (size_t)(dstY + row) * stride + (size_t)dstX * 4u,
+			        ctx->shadow + (size_t)(srcY + row) * stride + (size_t)srcX * 4u,
+			        (size_t)width * 4u);
+		}
+
+		BYTE payload[12];
+		put_u16(payload, (UINT16)srcX);
+		put_u16(payload + 2, (UINT16)srcY);
+		put_u16(payload + 4, (UINT16)width);
+		put_u16(payload + 6, (UINT16)height);
+		put_u16(payload + 8, (UINT16)dstX);
+		put_u16(payload + 10, (UINT16)dstY);
+		wire_send(ctx, "CPYR", payload, sizeof(payload));
+		ctx->copiesSent++;
+	}
+}
+
+static UINT tx_SurfaceToSurface(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_TO_SURFACE_PDU* pdu)
+{
+	termixContext* ctx = g_session;
+	if (ctx)
+	{
+		paint_lock(ctx, gfx);
+		forward_copy(ctx, pdu);
+		paint_unlock(ctx, gfx);
+	}
+	return gdi_SurfaceToSurfaceFn ? gdi_SurfaceToSurfaceFn(gfx, pdu) : CHANNEL_RC_OK;
 }
 
 /*
@@ -1253,13 +1619,14 @@ static void accumulate_invalid_regions(termixContext* ctx, RdpgfxClientContext* 
  */
 static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx)
 {
-	if (!gfx)
+	if (!gfx || !has_pending_regions(ctx))
 		return;
 
 	const UINT64 now = GetTickCount64();
-	if (now - ctx->lastFlushTick < FALLBACK_FLUSH_MS && pending_bytes(ctx) >= FLUSH_NOW_BYTES)
+	const BOOL large = pending_bytes(ctx) >= FLUSH_NOW_BYTES;
+	if (large && (now - ctx->lastFlushTick < flush_interval(ctx) || browser_is_behind(ctx, now)))
 		return;
-	ctx->lastFlushTick = now;
+	const UINT64 sentBefore = ctx->rectBytesSent;
 
 	for (UINT32 i = 0; i < MAX_TRACKED_SURFACES; i++)
 	{
@@ -1275,6 +1642,40 @@ static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx)
 
 		region16_clear(&slot->region);
 	}
+
+	/* The clock runs from when the pixels left, not from when their encoding
+	 * began: a flush that took longer than its interval owes the rest of the
+	 * session a turn. A small update does not restart it. */
+	if (!large)
+		return;
+	ctx->lastFlushTick = GetTickCount64();
+	if (ctx->rectBytesSent == sentBefore)
+		return;
+
+	BYTE payload[4];
+	ctx->flushSeq++;
+	put_u32(payload, FLUSH_FRAME_BIT | ctx->flushSeq);
+	wire_send(ctx, "FEND", payload, sizeof(payload));
+}
+
+/*
+ * The GDI painting its surfaces to its own desktop, which is also where it
+ * forgets what changed on them.
+ *
+ * Inside a frame tx_EndFrame has already read that. A command outside any
+ * frame gets here with nobody having looked, so it is collected, and the
+ * session loop sends it.
+ */
+static UINT tx_UpdateSurfaces(RdpgfxClientContext* gfx)
+{
+	termixContext* ctx = g_session;
+	if (ctx)
+	{
+		paint_lock(ctx, gfx);
+		accumulate_invalid_regions(ctx, gfx);
+		paint_unlock(ctx, gfx);
+	}
+	return gdi_UpdateSurfacesFn ? gdi_UpdateSurfacesFn(gfx) : CHANNEL_RC_OK;
 }
 
 /*
@@ -1374,22 +1775,15 @@ static UINT tx_SurfaceCommand(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COM
 	 * policy is on. Without it the desktop is drawn entirely in ClearCodec and
 	 * progressive, and a passthrough that carries H.264 alone shows a black
 	 * screen on a session where everything else works. So those commands go
-	 * through the GDI, which already decodes them, and the decoded region is
+	 * through the GDI, which already decodes them, and what they changed is
 	 * sent as pixels.
 	 *
-	 * This is the expensive path -- decoding and a raw copy per update, which
-	 * is what the H.264 route exists to avoid -- so it is a fallback, not the
-	 * design. H.264 never reaches the GDI.
+	 * Not from here. The GDI records what a command touched, and the end of the
+	 * frame sends that; sending the command's own rect as well put every
+	 * ClearCodec update on the wire twice, the first time past the clock.
+	 * H.264 never reaches the GDI.
 	 */
-	if (!gdi_SurfaceCommandFn)
-		return CHANNEL_RC_OK;
-
-	const UINT rc = gdi_SurfaceCommandFn(gfx, cmd);
-	if (rc != CHANNEL_RC_OK)
-		return rc;
-
-	return send_surface_rect(ctx, gfx, (UINT16)cmd->surfaceId, cmd->left, cmd->top, cmd->right,
-	                         cmd->bottom);
+	return gdi_SurfaceCommandFn ? gdi_SurfaceCommandFn(gfx, cmd) : CHANNEL_RC_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1605,6 +1999,8 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 		gdi_StartFrameFn = gfx->StartFrame;
 		gdi_EndFrameFn = gfx->EndFrame;
 		gdi_SurfaceCommandFn = gfx->SurfaceCommand;
+		gdi_SurfaceToSurfaceFn = gfx->SurfaceToSurface;
+		gdi_UpdateSurfacesFn = gfx->UpdateSurfaces;
 		gdi_CapsConfirmFn = gfx->CapsConfirm;
 
 		gfx->CapsConfirm = tx_CapsConfirm;
@@ -1618,6 +2014,8 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 		/* DeactivateClientDecoding leaves this null, which is why the frames
 		 * can be taken without the library ever decoding one. */
 		gfx->SurfaceCommand = tx_SurfaceCommand;
+		gfx->SurfaceToSurface = tx_SurfaceToSurface;
+		gfx->UpdateSurfaces = tx_UpdateSurfaces;
 
 		fprintf(stderr, "[%s] graphics pipeline attached (gdi bookkeeping + avc420 passthrough)\n",
 		        TAG);
@@ -1630,7 +2028,11 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 static void tx_OnChannelDisconnected(void* context, const ChannelDisconnectedEventArgs* e)
 {
 	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0 && g_session)
+	{
+		pthread_mutex_lock(&g_session->paintLock);
 		g_session->gfx = NULL;
+		pthread_mutex_unlock(&g_session->paintLock);
+	}
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
@@ -1996,7 +2398,10 @@ static BOOL tx_desktop_resize(rdpContext* context)
 	BYTE payload[8];
 	put_u32(payload, width);
 	put_u32(payload + 4, height);
+	pthread_mutex_lock(&ctx->paintLock);
 	wire_send(ctx, "HELO", payload, sizeof(payload));
+	shadow_reset(ctx, width, height);
+	pthread_mutex_unlock(&ctx->paintLock);
 
 	fprintf(stderr, "[%s] desktop resize %ux%u\n", TAG, width, height);
 	fflush(stderr);
@@ -2041,7 +2446,10 @@ static BOOL tx_post_connect(freerdp* instance)
 	BYTE payload[8];
 	put_u32(payload, ctx->desktopWidth);
 	put_u32(payload + 4, ctx->desktopHeight);
+	pthread_mutex_lock(&ctx->paintLock);
 	wire_send(ctx, "HELO", payload, sizeof(payload));
+	shadow_reset(ctx, ctx->desktopWidth, ctx->desktopHeight);
+	pthread_mutex_unlock(&ctx->paintLock);
 	fprintf(stderr, "[%s] post_connect sent HELO %ux%u\n", TAG, ctx->desktopWidth,
 	        ctx->desktopHeight);
 	fflush(stderr);
@@ -2131,10 +2539,24 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 		 * goes that way now. Slower and far more bandwidth, but a picture. */
 		if (!ctx->serverDecode)
 		{
+			/* What it painted before is unknown, so start from nothing. */
+			pthread_mutex_lock(&ctx->paintLock);
 			ctx->serverDecode = TRUE;
+			if (ctx->shadow)
+				shadow_reset(ctx, ctx->shadowWidth, ctx->shadowHeight);
+			pthread_mutex_unlock(&ctx->paintLock);
 			fprintf(stderr, "[%s] browser cannot decode; decoding on this side\n", TAG);
 			fflush(stderr);
 		}
+	}
+	else if (memcmp(magic, "FACK", 4) == 0 && length >= 4)
+	{
+		/* The server's own frames are acknowledged by the library, so an
+		 * answer to one of those is of no use here. One to a flush of this
+		 * side says how far the browser has got. */
+		const UINT32 frameId = read_u32(payload);
+		if (frameId & FLUSH_FRAME_BIT)
+			__atomic_store_n(&ctx->flushAcked, frameId & ~FLUSH_FRAME_BIT, __ATOMIC_RELEASE);
 	}
 	else if (memcmp(magic, "CLIP", 4) == 0)
 	{
@@ -2160,9 +2582,6 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 	else
 		handled = FALSE;
 
-	/* FACK is accepted and ignored: rdpgfx_recv_end_frame_pdu acknowledges
-	 * frames itself, so sending a second one from here would be wrong. The
-	 * browser still sends it, and it still marks how far it has decoded. */
 	if (handled && !sent && ctx->inputRejected++ == 0)
 	{
 		fprintf(stderr, "[%s] FreeRDP rejected an input event (%.4s)\n", TAG, magic);
@@ -2227,6 +2646,7 @@ static BOOL tx_client_new(freerdp* instance, rdpContext* context)
 	instance->PostDisconnect = tx_post_disconnect;
 	pthread_mutex_init(&ctx->writeLock, NULL);
 	pthread_mutex_init(&ctx->clipboardLock, NULL);
+	pthread_mutex_init(&ctx->paintLock, NULL);
 	return TRUE;
 }
 
@@ -2237,6 +2657,9 @@ static void tx_client_free(freerdp* instance, rdpContext* context)
 	termixContext* ctx = (termixContext*)context;
 	pthread_mutex_destroy(&ctx->writeLock);
 	pthread_mutex_destroy(&ctx->clipboardLock);
+	pthread_mutex_destroy(&ctx->paintLock);
+	free(ctx->shadow);
+	free(ctx->scratch);
 	free(ctx->outgoingClipboard);
 }
 
@@ -2355,6 +2778,17 @@ static int run_session(int sock, const char* json)
 		fflush(stderr);
 	}
 
+	const char* flushEnv = getenv("BRIDGE_FLUSH_MS");
+	if (flushEnv && *flushEnv)
+	{
+		const long parsed = strtol(flushEnv, NULL, 10);
+		if (parsed > 0 && parsed <= 1000)
+			ctx->flushMs = (UINT32)parsed;
+		fprintf(stderr, "[%s] large updates at most every %u ms\n", TAG,
+		        ctx->flushMs ? ctx->flushMs : FALLBACK_FLUSH_MS);
+		fflush(stderr);
+	}
+
 	const char* qualityEnv = getenv("BRIDGE_RECT_QUALITY");
 	if (qualityEnv && *qualityEnv)
 	{
@@ -2398,6 +2832,8 @@ static int run_session(int sock, const char* json)
 	 * override, because a bridge that has to be taken out of the printing
 	 * business should not require every host to be edited. */
 	ctx->wantPrinter = json_bool(json, "printer", FALSE);
+	/* A browser that does not know CPYR would skip it and be wrong for good. */
+	ctx->copyRects = json_bool(json, "copyRects", FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, ignoreCert);
 	freerdp_settings_set_bool(settings, FreeRDP_AutoAcceptCertificate, ignoreCert);
 
@@ -2506,7 +2942,11 @@ static int run_session(int sock, const char* json)
 		/* A repaint that nothing follows must not sit in the pending region
 		 * until the next one. While something is owed the loop wakes on the
 		 * flush interval instead of the idle one. */
-		const DWORD timeout = has_pending_regions(ctx) ? FALLBACK_FLUSH_MS : 1000;
+		RdpgfxClientContext* gfx = ctx->gfx;
+		paint_lock(ctx, gfx);
+		flush_pending_regions(ctx, gfx);
+		const DWORD timeout = has_pending_regions(ctx) ? flush_interval(ctx) : 1000;
+		paint_unlock(ctx, gfx);
 		const DWORD wait = WaitForMultipleObjects(count, handles, FALSE, timeout);
 		if (wait == WAIT_FAILED)
 		{
@@ -2516,9 +2956,6 @@ static int run_session(int sock, const char* json)
 
 		if (wait == WAIT_TIMEOUT)
 		{
-			/* The wake this loop asked for when something was owed. */
-			flush_pending_regions(ctx, ctx->gfx);
-
 			/* Nothing happened this second. Say so periodically: silence here
 			 * is itself the symptom when a server accepts the session and then
 			 * never sends a frame. The short wake does not count as a second. */

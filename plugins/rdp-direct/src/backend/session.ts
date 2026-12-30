@@ -101,6 +101,7 @@ export async function runSession({
     height,
     ignoreCert: true,
     printer: settings.printing,
+    copyRects: url.searchParams.get("copyRects") === "1",
   };
 
   const bridgeUrl = (await ctx.settings.get<string>("bridgeUrl")) ?? "";

@@ -118,6 +118,10 @@ export function connectRdpDirect({
   url.searchParams.set("width", String(Math.round(rect.width) || 1920));
   url.searchParams.set("height", String(Math.round(rect.height) || 1080));
 
+  // A bridge only sends CPYR to a browser that says it can: one that skipped it
+  // would show the wrong picture from then on.
+  url.searchParams.set("copyRects", "1");
+
   const worker = new Worker(decoderWorkerUrl, { type: "module" });
 
   // The canvas is created here rather than taken from React. A canvas can only

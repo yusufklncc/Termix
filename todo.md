@@ -831,3 +831,7 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
 - [x] Oturum kaydı eklentisi kapalıyken Direct RDP hiç açılmıyordu
 - Kullanıcının tarayıcısı ile Termix arası ~10 Mbit ölçüldü; Termix'in kendisi
   80 MB/sn'den fazla taşıyor (1-2 ms). Hattın nerede daraldığı bilinmiyor
+- [x] `26.12.2-rdp.51`, gerçek Windows, kullanıcı: "baya iyi olmuş". Kesintisiz
+      gezdirmede sunucu 30,8 güncelleme/sn, tarayıcı 30,0 kare/sn çizdi (rdp.50:
+      8), kopyaların hepsi iletildi. Çizim gecikmesi bir oturumda ~60 ms,
+      sonrakinde 5-17 ms: hattın hızı oturumdan oturuma değişiyor

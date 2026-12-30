@@ -29,12 +29,14 @@ type InboundMessage =
   | { type: "rect"; payload: ArrayBuffer }
   | { type: "rectw"; payload: ArrayBuffer }
   | { type: "copy"; payload: ArrayBuffer }
-  | { type: "frame-end" }
+  | { type: "frame-end"; frameId?: number }
   | { type: "reset" }
   | { type: "close" };
 
 type OutboundMessage =
   | { type: "ready" }
+  /* Everything up to the end of this frame is on the canvas. */
+  | { type: "painted"; frameId: number }
   | {
       type: "stats";
       decoded: number;
@@ -316,15 +318,20 @@ function addStep(step: Promise<() => void>) {
   // Reported when its turn comes; until then nobody is listening.
   step.catch(() => {});
   frameSteps.push(step);
-  frameTimer ??= setTimeout(endFrame, FRAME_END_MS);
+  frameTimer ??= setTimeout(() => endFrame(), FRAME_END_MS);
 }
 
-function endFrame() {
+function endFrame(frameId?: number) {
   if (frameTimer !== null) {
     clearTimeout(frameTimer);
     frameTimer = null;
   }
-  if (frameSteps.length === 0) return;
+  if (frameSteps.length === 0) {
+    // Nothing of its own to show, but what came before it still has to be.
+    if (frameId !== undefined)
+      regionQueue = regionQueue.then(() => post({ type: "painted", frameId }));
+    return;
+  }
   const steps = frameSteps;
   frameSteps = [];
   regionQueue = regionQueue.then(async () => {
@@ -340,6 +347,7 @@ function endFrame() {
         console.warn(`[rdp-direct] could not paint a region: ${error}`);
       }
     }
+    if (frameId !== undefined) post({ type: "painted", frameId });
   });
 }
 
@@ -635,7 +643,7 @@ self.onmessage = async (event: MessageEvent<InboundMessage>) => {
     }
 
     case "frame-end": {
-      endFrame();
+      endFrame(message.frameId);
       break;
     }
 

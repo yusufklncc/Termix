@@ -101,6 +101,9 @@
 #define FLUSH_ACK_TIMEOUT_MS 500u
 #define FLUSH_FRAME_BIT 0x80000000u
 
+/* Frames remembered until the browser says it painted them. */
+#define FRAME_MARKS 64u
+
 /* Two updates further apart than this were not one movement. */
 #define MOVING_GAP_MS 250u
 
@@ -195,6 +198,25 @@ typedef struct
 	size_t scratchSize;
 	/* FALLBACK_FLUSH_MS, or what BRIDGE_FLUSH_MS asks for instead. */
 	UINT32 flushMs;
+	/* Something was sent that no FEND has followed yet, so the browser holds
+	 * it, and how much of what is pending a copy already took care of. */
+	BOOL unshown;
+	UINT64 copiedBytes;
+
+	/* When each of the last frames left, to time the browser's answer. The
+	 * reader thread takes them out again. */
+	pthread_mutex_t marksLock;
+	struct
+	{
+		UINT32 id;
+		UINT64 sent;
+	} marks[FRAME_MARKS];
+	UINT32 nextMark;
+	UINT32 framesPainted;
+	UINT64 paintDelaySum;
+	UINT64 paintDelayMax;
+	UINT64 lastPaintTick;
+	UINT64 longestPaintGap;
 	/* Whether this browser understands CPYR. */
 	BOOL copyRects;
 	BOOL avcSeen;
@@ -520,6 +542,52 @@ static void paint_unlock(termixContext* ctx, RdpgfxClientContext* gfx)
 		LeaveCriticalSection(&gfx->mux);
 }
 
+/*
+ * Ends a frame for the browser, which shows what it holds and then answers.
+ *
+ * Only a frame that carried something is timed. The time runs from here to the
+ * answer: the way there, decoding, painting, and the way back.
+ */
+static void send_frame_end(termixContext* ctx, UINT32 frameId)
+{
+	if (ctx->unshown)
+	{
+		pthread_mutex_lock(&ctx->marksLock);
+		ctx->marks[ctx->nextMark].id = frameId;
+		ctx->marks[ctx->nextMark].sent = GetTickCount64();
+		ctx->nextMark = (ctx->nextMark + 1u) % FRAME_MARKS;
+		pthread_mutex_unlock(&ctx->marksLock);
+	}
+	ctx->unshown = FALSE;
+
+	BYTE payload[4];
+	put_u32(payload, frameId);
+	wire_send(ctx, "FEND", payload, sizeof(payload));
+}
+
+static void note_painted(termixContext* ctx, UINT32 frameId)
+{
+	const UINT64 now = GetTickCount64();
+	pthread_mutex_lock(&ctx->marksLock);
+	for (UINT32 i = 0; i < FRAME_MARKS; i++)
+	{
+		if (!ctx->marks[i].sent || ctx->marks[i].id != frameId)
+			continue;
+		const UINT64 delay = now - ctx->marks[i].sent;
+		ctx->marks[i].sent = 0;
+		ctx->framesPainted++;
+		ctx->paintDelaySum += delay;
+		if (delay > ctx->paintDelayMax)
+			ctx->paintDelayMax = delay;
+		const UINT64 gap = now - ctx->lastPaintTick;
+		if (gap < MOVING_GAP_MS && gap > ctx->longestPaintGap)
+			ctx->longestPaintGap = gap;
+		ctx->lastPaintTick = now;
+		break;
+	}
+	pthread_mutex_unlock(&ctx->marksLock);
+}
+
 static UINT64 pending_bytes(const termixContext* ctx);
 static BOOL has_pending_regions(const termixContext* ctx);
 static void shadow_reset(termixContext* ctx, UINT32 width, UINT32 height);
@@ -612,11 +680,12 @@ static UINT tx_EndFrame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* pd
 			ctx->updatesSeen++;
 		}
 		flush_pending_regions(ctx, gfx, TRUE);
+		/* A copy whose uncovered strips have to wait for the clock waits with
+		 * them. Ended here, the window would be shown moved with its old edge
+		 * still behind it; the flush that sends the strips ends the frame. */
+		if (!ctx->unshown || !has_pending_regions(ctx))
+			send_frame_end(ctx, pdu->frameId);
 		paint_unlock(ctx, gfx);
-
-		BYTE payload[4];
-		put_u32(payload, pdu->frameId);
-		wire_send(ctx, "FEND", payload, sizeof(payload));
 	}
 	return gdi_EndFrameFn ? gdi_EndFrameFn(gfx, pdu) : CHANNEL_RC_OK;
 }
@@ -1111,6 +1180,7 @@ static UINT send_pixels(termixContext* ctx, UINT16 surfaceId, UINT32 left, UINT3
 	put_u16(header + 6, (UINT16)width);
 	put_u16(header + 8, (UINT16)height);
 
+	ctx->unshown = TRUE;
 	ctx->rectsSent++;
 	ctx->rectBytesRaw += total;
 
@@ -1528,6 +1598,8 @@ static void forward_copy(termixContext* ctx, const RDPGFX_SURFACE_TO_SURFACE_PDU
 		put_u16(payload + 8, (UINT16)dstX);
 		put_u16(payload + 10, (UINT16)dstY);
 		wire_send(ctx, "CPYR", payload, sizeof(payload));
+		ctx->unshown = TRUE;
+		ctx->copiedBytes += (UINT64)width * height * 4u;
 		ctx->copiesSent++;
 	}
 }
@@ -1643,10 +1715,16 @@ static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx, 
 		return;
 
 	const UINT64 now = GetTickCount64();
-	const BOOL large = pending_bytes(ctx) >= FLUSH_NOW_BYTES;
-	if (large && (now - ctx->lastFlushTick < flush_interval(ctx) || browser_is_behind(ctx, now)))
+	/* Where a copy went is dirty too, and is already right: counted, every
+	 * step of a dragged window looked like a repaint of all of it and waited
+	 * for the clock. */
+	const UINT64 owed = pending_bytes(ctx);
+	const UINT64 expected = owed > ctx->copiedBytes ? owed - ctx->copiedBytes : 0;
+	if (expected >= FLUSH_NOW_BYTES &&
+	    (now - ctx->lastFlushTick < flush_interval(ctx) || browser_is_behind(ctx, now)))
 		return;
-	const UINT64 sentBefore = ctx->rectBytesSent;
+	const UINT64 rawBefore = ctx->rectBytesRaw;
+	ctx->copiedBytes = 0;
 
 	for (UINT32 i = 0; i < MAX_TRACKED_SURFACES; i++)
 	{
@@ -1663,24 +1741,22 @@ static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx, 
 		region16_clear(&slot->region);
 	}
 
-	/* The clock runs from when the pixels left, not from when their encoding
-	 * began: a flush that took longer than its interval owes the rest of the
-	 * session a turn. A small update does not restart it. */
+	/* What was sent, not what was dirty, decides whether this one counts
+	 * against the clock and the browser. The clock runs from the start: with
+	 * the encoding added, a server drawing 30 times a second lost a frame
+	 * whenever that took half its interval. A browser that cannot keep up is
+	 * what the answers are for. */
+	const BOOL large = ctx->rectBytesRaw - rawBefore >= FLUSH_NOW_BYTES;
 	if (large)
-		ctx->lastFlushTick = GetTickCount64();
-	if (ctx->rectBytesSent == sentBefore)
-		return;
+	{
+		ctx->lastFlushTick = now;
+		ctx->flushSeq++;
+	}
 
 	/* The browser shows a frame when it ends. Inside one, the server's own end
 	 * follows; what the session loop sends has only this. */
-	if (!large && inFrame)
-		return;
-
-	BYTE payload[4];
-	if (large)
-		ctx->flushSeq++;
-	put_u32(payload, FLUSH_FRAME_BIT | ctx->flushSeq);
-	wire_send(ctx, "FEND", payload, sizeof(payload));
+	if (large || (!inFrame && ctx->unshown))
+		send_frame_end(ctx, FLUSH_FRAME_BIT | ctx->flushSeq);
 }
 
 /*
@@ -2580,6 +2656,7 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 		 * answer to one of those is of no use here. One to a flush of this
 		 * side says how far the browser has got. */
 		const UINT32 frameId = read_u32(payload);
+		note_painted(ctx, frameId);
 		if (frameId & FLUSH_FRAME_BIT)
 			__atomic_store_n(&ctx->flushAcked, frameId & ~FLUSH_FRAME_BIT, __ATOMIC_RELEASE);
 	}
@@ -2672,6 +2749,7 @@ static BOOL tx_client_new(freerdp* instance, rdpContext* context)
 	pthread_mutex_init(&ctx->writeLock, NULL);
 	pthread_mutex_init(&ctx->clipboardLock, NULL);
 	pthread_mutex_init(&ctx->paintLock, NULL);
+	pthread_mutex_init(&ctx->marksLock, NULL);
 	return TRUE;
 }
 
@@ -2683,6 +2761,7 @@ static void tx_client_free(freerdp* instance, rdpContext* context)
 	pthread_mutex_destroy(&ctx->writeLock);
 	pthread_mutex_destroy(&ctx->clipboardLock);
 	pthread_mutex_destroy(&ctx->paintLock);
+	pthread_mutex_destroy(&ctx->marksLock);
 	free(ctx->shadow);
 	free(ctx->scratch);
 	free(ctx->outgoingClipboard);
@@ -2924,6 +3003,21 @@ static int run_session(int sock, const char* json)
 			        (unsigned long long)ctx->longestGap);
 			statsUpdates = ctx->updatesSeen;
 			ctx->longestGap = 0;
+
+			/* The other end of the same frames: how many the browser showed,
+			 * how long after they left here, and the longest it stood still. */
+			pthread_mutex_lock(&ctx->marksLock);
+			if (ctx->framesPainted)
+				fprintf(stderr,
+				        "[%s] browser painted %.1f frames/s, %.0fms after sending (max %llums), "
+				        "longest gap while moving %llums\n",
+				        TAG, (double)ctx->framesPainted * 1000.0 / (double)(now - statsTick),
+				        (double)ctx->paintDelaySum / ctx->framesPainted,
+				        (unsigned long long)ctx->paintDelayMax,
+				        (unsigned long long)ctx->longestPaintGap);
+			ctx->framesPainted = 0;
+			ctx->paintDelaySum = ctx->paintDelayMax = ctx->longestPaintGap = 0;
+			pthread_mutex_unlock(&ctx->marksLock);
 			fflush(stderr);
 			log_codec_mix(ctx);
 			statsTick = now;

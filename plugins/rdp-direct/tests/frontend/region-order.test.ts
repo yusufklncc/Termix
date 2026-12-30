@@ -33,17 +33,18 @@ describe("a copy", () => {
     expect(parseCopyRect(new DataView(words(0, 0, 0, 9, 0, 0)), 12)).toBeNull();
   });
 
-  it("is shown with the rest of its frame, which the session still answers", () => {
+  it("is shown with the rest of its frame", () => {
     const worker = { postMessage: vi.fn() } as unknown as Worker;
     const renderer = createRdpRenderer({
       worker,
       surface: { style: { cursor: "" } },
     });
-    // Unhandled is what makes the live session send its acknowledgement.
-    expect(
-      renderer.handle({ magic: "FEND", payload: new Uint8Array(4) } as never),
-    ).toBe(false);
-    expect(worker.postMessage).toHaveBeenCalledWith({ type: "frame-end" });
+    const payload = new Uint8Array(new Uint32Array([0x80000007]).buffer);
+    expect(renderer.handle({ magic: "FEND", payload } as never)).toBe(true);
+    expect(worker.postMessage).toHaveBeenCalledWith({
+      type: "frame-end",
+      frameId: 0x80000007,
+    });
   });
 
   it("reaches the worker, on playback as in a session", () => {
@@ -167,6 +168,45 @@ describe("the worker", () => {
     finish[0]({ close: vi.fn() });
     await settle();
     expect(turns).toEqual([0, 0]);
+  });
+
+  it("answers for a frame only once it is painted, and in order", async () => {
+    vi.resetModules();
+    vi.stubGlobal("VideoDecoder", class {});
+    const painted: number[] = [];
+    vi.spyOn(self, "postMessage").mockImplementation(((message: {
+      type: string;
+      frameId: number;
+    }) => {
+      if (message.type === "painted") painted.push(message.frameId);
+    }) as never);
+    const finish: ((bitmap: unknown) => void)[] = [];
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(() => new Promise((resolve) => finish.push(resolve))),
+    );
+    await import("../../src/frontend/rdp-decoder.worker");
+    const send = (data: unknown) =>
+      (self.onmessage as (event: { data: unknown }) => unknown)({ data });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    await send({
+      type: "init",
+      canvas: {
+        width: 64,
+        height: 64,
+        getContext: () => ({ drawImage: vi.fn() }),
+      },
+    });
+    await send({ type: "rectw", payload: words(1, 0, 0, 8, 8, 0) });
+    await send({ type: "frame-end", frameId: 1 });
+    // Nothing in this one, but it cannot be ahead of the one before.
+    await send({ type: "frame-end", frameId: 2 });
+    await settle();
+    expect(painted).toEqual([]);
+
+    finish[0]({ close: vi.fn() });
+    await settle();
+    expect(painted).toEqual([1, 2]);
   });
 
   it("does not wait for ever for a frame that never ends", async () => {

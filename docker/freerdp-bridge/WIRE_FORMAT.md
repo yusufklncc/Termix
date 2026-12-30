@@ -72,7 +72,12 @@ Tarayıcı `RECT`, `RECW` ve `CPYR`'yi geldikçe değil, `FEND` gelince **hep
 birden** çizer: sürüklenen bir pencere bir taşıma ve arkasında açılan şerittir,
 ayrı çizilirse şerit bir an eski hâliyle görünür. Bu yüzden köprü sunucunun
 karesi dışında gönderdiği bölgelerin ardından da bir `FEND` yollar (en üst biti
-1). `FEND`'siz kalan bölge 32 ms sonra yine de çizilir.
+1). `FEND`'siz kalan bölge 32 ms sonra yine de çizilir. Taşımanın açtığı şerit
+saat yüzünden bekliyorsa sunucunun `FEND`'i hiç iletilmez; kareyi, şeridi
+gönderen `FEND` bitirir.
+
+`FACK` kare **çizildikten sonra** gider. Köprü bundan tarayıcının gerçek çizim
+hızını ve gecikmesini loga yazar (`browser painted … frames/s`).
 
 ## Tarayıcı → Termix → köprü
 

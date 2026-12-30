@@ -2,12 +2,7 @@ import { attachKeyboardLock, type KeyboardLockState } from "./keyboard-lock.ts";
 // Built separately and imported as a URL: esbuild does not understand Vite's
 // new Worker(new URL(...)), and the decoder has to be off the main thread.
 import decoderWorkerUrl from "./generated/rdp-decoder.worker.js?url";
-import {
-  encodeRdpFrame,
-  readFrameId,
-  readHelo,
-  RdpFrameReader,
-} from "./rdp-wire.ts";
+import { encodeRdpFrame, readHelo, RdpFrameReader } from "./rdp-wire.ts";
 import { createRdpRenderer } from "./rdp-render.ts";
 import type { PrintedDocument } from "./rdp-print.ts";
 import {
@@ -154,7 +149,14 @@ export function connectRdpDirect({
 
   worker.onmessage = (event: MessageEvent) => {
     if (event.data?.type === "error") onState("failed", event.data.message);
-    else if (event.data?.type === "decoder-unusable") {
+    else if (event.data?.type === "painted") {
+      // Sent once the frame is on the canvas, not when it arrived: the bridge
+      // reads the answers as how far this browser has got, and holds back
+      // while it is behind.
+      const payload = new Uint8Array(4);
+      new DataView(payload.buffer).setUint32(0, event.data.frameId, true);
+      send("FACK", payload);
+    } else if (event.data?.type === "decoder-unusable") {
       // Ask the bridge to decode instead. It already does this for codecs the
       // passthrough never carried, and the result is a picture rather than a
       // black screen.
@@ -373,17 +375,6 @@ export function connectRdpDirect({
       }
 
       switch (frame.magic) {
-        case "FEND": {
-          const frameId = readFrameId(frame.payload);
-          if (frameId === null) break;
-          // Acknowledging is what keeps the server sending, and holding the ack
-          // back when we are behind is the back-pressure.
-          const payload = new Uint8Array(4);
-          new DataView(payload.buffer).setUint32(0, frameId, true);
-          send("FACK", payload);
-          break;
-        }
-
         case "CLIP": {
           receiveClipboard(frame.payload);
           break;

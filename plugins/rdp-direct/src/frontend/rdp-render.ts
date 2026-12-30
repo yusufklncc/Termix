@@ -1,4 +1,4 @@
-import { readHelo, type RdpFrame } from "./rdp-wire.ts";
+import { readFrameId, readHelo, type RdpFrame } from "./rdp-wire.ts";
 import { createRdpAudio, type RdpAudio } from "./rdp-audio.ts";
 import { createPrintCollector, type PrintedDocument } from "./rdp-print.ts";
 
@@ -135,10 +135,14 @@ export function createRdpRenderer({
           return true;
 
         // Everything the frame changed has arrived, so it can be shown at once.
-        // Not handled here in full: a live session also acknowledges it.
+        // The worker answers with "painted" once it is, which is what a live
+        // session acknowledges; a recording has nobody to tell.
         case "FEND":
-          worker.postMessage({ type: "frame-end" });
-          return false;
+          worker.postMessage({
+            type: "frame-end",
+            frameId: readFrameId(frame.payload) ?? undefined,
+          });
+          return true;
 
         // Pixels already on the canvas that moved: a scroll, a dragged window.
         case "CPYR":

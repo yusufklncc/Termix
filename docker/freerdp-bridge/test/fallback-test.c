@@ -37,6 +37,10 @@ static volatile UINT64 lastFrameMs = 0;
 static volatile UINT32 fenceSeen = 0;
 /* Regions and copies with no frame end behind them, which a browser holds. */
 static volatile UINT32 unshown = 0;
+/* Frames ended with a copy and nothing painted after it. Every copy here
+ * uncovers something, so each is a window shown moved with its old edge. */
+static BOOL copyAlone = FALSE;
+static volatile UINT32 bareCopies = 0;
 
 /* ---- the browser ---- */
 
@@ -88,6 +92,7 @@ static void* browser(void* arg)
 				WebPFree(pixels);
 			pictures++;
 			unshown++;
+			copyAlone = FALSE;
 			lastFrameMs = GetTickCount64();
 		}
 		else if (!memcmp(header, "CPYR", 4))
@@ -103,9 +108,15 @@ static void* browser(void* arg)
 			free(moved);
 			copies++;
 			unshown++;
+			copyAlone = TRUE;
 		}
 		else if (!memcmp(header, "FEND", 4))
+		{
+			if (copyAlone)
+				bareCopies++;
+			copyAlone = FALSE;
 			unshown = 0;
+		}
 		pthread_mutex_unlock(&canvasLock);
 		if (!memcmp(header, "FEND", 4) && (read_u32(payload) & FENCE))
 			fenceSeen = read_u32(payload);
@@ -351,6 +362,14 @@ static void finish(const char* name)
 	const BOOL ok = lossy ? worst < 90 : wrong == 0;
 	if (!ok)
 		failures++;
+#ifndef OLD_BRIDGE
+	if (bareCopies)
+	{
+		printf("FAIL %u copies shown without what they uncovered\n", bareCopies);
+		failures++;
+		bareCopies = 0;
+	}
+#endif
 	printf("%-4s %-28s %8llu KB  %5u pictures %4u copies  %6.1f ms/update (max %5.1f)  "
 	       "behind %4llu ms  wrong %u\n",
 	       ok ? "ok" : "FAIL", name, (unsigned long long)(sent / 1024u), pics, cps,
@@ -399,6 +418,7 @@ int main(int argc, char* argv[])
 	gfx.UpdateSurfaces = update;
 #else
 	pthread_mutex_init(&ctx->paintLock, NULL);
+	pthread_mutex_init(&ctx->marksLock, NULL);
 	ctx->copyRects = TRUE;
 	gdi_SurfaceToSurfaceFn = gdi_copy;
 	gdi_UpdateSurfacesFn = update;
@@ -501,6 +521,30 @@ int main(int argc, char* argv[])
 		pace(16);
 	}
 	finish("window drag with copies");
+
+	/* Quick, large steps: the strips alone are more than goes out at once. */
+	begin();
+	for (int i = 0; i < 40; i++)
+	{
+		const UINT32 nx = i % 2 ? wx - 130 : wx + 130, ny = i % 2 ? wy - 60 : wy + 60;
+		move(wx, wy, 700, 450, nx, ny);
+		memcpy(scene, desk, (size_t)W * H * 4u);
+		if (i % 2)
+		{
+			draw(scene, wx, ny + 450, 700, 60);
+			draw(scene, nx + 700, wy, 130, 450);
+		}
+		else
+		{
+			draw(scene, wx, wy, 700, 60);
+			draw(scene, wx, wy, 130, 450);
+		}
+		timed_end_frame();
+		wx = nx;
+		wy = ny;
+		pace(4);
+	}
+	finish("window thrown about");
 
 	/* A command outside any frame has nobody but the session loop to send it. */
 	begin();

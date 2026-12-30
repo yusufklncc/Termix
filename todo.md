@@ -814,3 +814,12 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       15 sn boyunca saniyede 30-31 güncelleme gönderdi, köprüde bekleyen yok.
       Yani sınır Windows'un RDP'deki 30 fps tavanı; ötesi için hedefte
       `DWMFRAMEINTERVAL` gerekir (kullanıcı bu sunucularda istemiyor)
+- [x] Mentör önerisi (2026-12-31), ölçülerek: taşımanın açtığı şerit saat
+      yüzünden beklerken kare bitirilmiyor (hızlı büyük hareketlerde 40'ta 27,
+      kaydırmada 89'da 5 → 0); kopyalanan alan "büyük güncelleme" sayılmıyor;
+      saat gönderimin başından işliyor; `FACK` çizimden sonra, köprü logu
+      tarayıcının çizim hızını ve gecikmesini yazıyor (`browser painted`)
+- Yapılmadı: fareyi `requestAnimationFrame` ile birleştirmek (tarayıcı zaten
+  kare başına bir olay veriyor: 180 Hz ekranda saniyede tam 180);
+  `BRIDGE_GFX_SUSPEND_ACK` ve hareket hâlinde kayıplı kare (sunucu 30 fps
+  tavanında, bekleyen veri yok)

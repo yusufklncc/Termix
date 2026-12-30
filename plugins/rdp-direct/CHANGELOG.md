@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.2
+
+### Changed
+
+- A frame is acknowledged once it is on screen instead of when it arrives, so
+  the bridge knows how far the browser really is and logs how fast it paints.
+
+### Fixed
+
+- A window moved in large, quick steps could still be shown for a moment with
+  its old edge behind it, when what it uncovered had to wait for the bridge's
+  clock. Needs the matching bridge image.
+
 ## 1.2.1
 
 ### Changed

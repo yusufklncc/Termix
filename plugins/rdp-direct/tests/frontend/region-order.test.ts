@@ -33,6 +33,19 @@ describe("a copy", () => {
     expect(parseCopyRect(new DataView(words(0, 0, 0, 9, 0, 0)), 12)).toBeNull();
   });
 
+  it("is shown with the rest of its frame, which the session still answers", () => {
+    const worker = { postMessage: vi.fn() } as unknown as Worker;
+    const renderer = createRdpRenderer({
+      worker,
+      surface: { style: { cursor: "" } },
+    });
+    // Unhandled is what makes the live session send its acknowledgement.
+    expect(
+      renderer.handle({ magic: "FEND", payload: new Uint8Array(4) } as never),
+    ).toBe(false);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: "frame-end" });
+  });
+
   it("reaches the worker, on playback as in a session", () => {
     const worker = { postMessage: vi.fn() } as unknown as Worker;
     const renderer = createRdpRenderer({
@@ -67,6 +80,7 @@ describe("the worker", () => {
     await send({ type: "rectw", payload: words(1, 0, 0, 8, 8, 0) });
     await send({ type: "copy", payload: words(0, 8, 64, 56, 0, 0) });
     await send({ type: "rectw", payload: words(1, 0, 56, 64, 8, 0) });
+    await send({ type: "frame-end" });
     await settle();
 
     // Both pictures are already being decoded, and nothing is on screen yet.
@@ -112,7 +126,62 @@ describe("the worker", () => {
     });
     await send({ type: "rectw", payload: words(1, 0, 0, 8, 8, 0) });
     await send({ type: "rectw", payload: words(1, 8, 8, 8, 8, 0) });
+    await send({ type: "frame-end" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(drawImage.mock.calls).toEqual([[good, 8, 8]]);
+  });
+
+  it("paints a frame in one go, once all of it is ready", async () => {
+    vi.resetModules();
+    vi.stubGlobal("VideoDecoder", class {});
+    vi.spyOn(self, "postMessage").mockImplementation(() => {});
+    const finish: ((bitmap: unknown) => void)[] = [];
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(() => new Promise((resolve) => finish.push(resolve))),
+    );
+    await import("../../src/frontend/rdp-decoder.worker");
+    const send = (data: unknown) =>
+      (self.onmessage as (event: { data: unknown }) => unknown)({ data });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    // The turn each painting happened in: the browser shows what is on the
+    // canvas between two of them.
+    let turn = 0;
+    const turns: number[] = [];
+    const drawImage = vi.fn(() => {
+      turns.push(turn);
+      queueMicrotask(() => turn++);
+    });
+    await send({
+      type: "init",
+      canvas: { width: 64, height: 64, getContext: () => ({ drawImage }) },
+    });
+
+    // A window that moved, and the strip it uncovered.
+    await send({ type: "copy", payload: words(0, 0, 32, 32, 8, 8) });
+    await send({ type: "rectw", payload: words(1, 0, 0, 32, 8, 0) });
+    await send({ type: "frame-end" });
+    await settle();
+    expect(drawImage).not.toHaveBeenCalled();
+
+    finish[0]({ close: vi.fn() });
+    await settle();
+    expect(turns).toEqual([0, 0]);
+  });
+
+  it("does not wait for ever for a frame that never ends", async () => {
+    vi.resetModules();
+    vi.stubGlobal("VideoDecoder", class {});
+    vi.spyOn(self, "postMessage").mockImplementation(() => {});
+    await import("../../src/frontend/rdp-decoder.worker");
+    const send = (data: unknown) =>
+      (self.onmessage as (event: { data: unknown }) => unknown)({ data });
+    const drawImage = vi.fn();
+    await send({
+      type: "init",
+      canvas: { width: 64, height: 64, getContext: () => ({ drawImage }) },
+    });
+    await send({ type: "copy", payload: words(0, 0, 32, 32, 8, 8) });
+    await vi.waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
   });
 });

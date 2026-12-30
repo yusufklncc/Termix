@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+### Changed
+
+- On hosts without H.264 everything one frame changed is painted at once. A
+  dragged window used to move first and have the edge behind it cleaned up a
+  moment later.
+
 ## 1.2.0
 
 ### Changed

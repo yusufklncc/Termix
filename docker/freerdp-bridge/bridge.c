@@ -101,6 +101,9 @@
 #define FLUSH_ACK_TIMEOUT_MS 500u
 #define FLUSH_FRAME_BIT 0x80000000u
 
+/* Two updates further apart than this were not one movement. */
+#define MOVING_GAP_MS 250u
+
 /* The unit in which a dirty region is compared with what the browser shows. */
 #define DIFF_TILE 32u
 /* A copy smaller than this is not worth a frame of its own. */
@@ -195,6 +198,11 @@ typedef struct
 	/* Whether this browser understands CPYR. */
 	BOOL copyRects;
 	BOOL avcSeen;
+	/* Frames in which the server changed something outside the H.264, for the
+	 * log: see tx_EndFrame. */
+	UINT32 updatesSeen;
+	UINT64 lastUpdateTick;
+	UINT64 longestGap;
 	UINT32 copiesSent;
 	UINT32 copiesOffered;
 	UINT64 unchangedBytes;
@@ -516,7 +524,7 @@ static UINT64 pending_bytes(const termixContext* ctx);
 static BOOL has_pending_regions(const termixContext* ctx);
 static void shadow_reset(termixContext* ctx, UINT32 width, UINT32 height);
 static void accumulate_invalid_regions(termixContext* ctx, RdpgfxClientContext* gfx);
-static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx);
+static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx, BOOL inFrame);
 
 static UINT tx_ResetGraphics(RdpgfxClientContext* gfx, const RDPGFX_RESET_GRAPHICS_PDU* pdu)
 {
@@ -591,7 +599,19 @@ static UINT tx_EndFrame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* pd
 		/* Before the GDI, which clears the invalid region as it paints. */
 		paint_lock(ctx, gfx);
 		accumulate_invalid_regions(ctx, gfx);
-		flush_pending_regions(ctx, gfx);
+		if (has_pending_regions(ctx))
+		{
+			/* How often the server changes the screen, and the longest it kept
+			 * the viewer waiting while something was moving. This is the rate
+			 * nothing on this side can raise. */
+			const UINT64 now = GetTickCount64();
+			const UINT64 gap = now - ctx->lastUpdateTick;
+			if (gap < MOVING_GAP_MS && gap > ctx->longestGap)
+				ctx->longestGap = gap;
+			ctx->lastUpdateTick = now;
+			ctx->updatesSeen++;
+		}
+		flush_pending_regions(ctx, gfx, TRUE);
 		paint_unlock(ctx, gfx);
 
 		BYTE payload[4];
@@ -1617,7 +1637,7 @@ static void accumulate_invalid_regions(termixContext* ctx, RdpgfxClientContext* 
  * area behind it once and goes quiet. Flushing only on the next frame would
  * leave that last update sitting here until something else happened to move.
  */
-static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx)
+static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx, BOOL inFrame)
 {
 	if (!gfx || !has_pending_regions(ctx))
 		return;
@@ -1646,14 +1666,19 @@ static void flush_pending_regions(termixContext* ctx, RdpgfxClientContext* gfx)
 	/* The clock runs from when the pixels left, not from when their encoding
 	 * began: a flush that took longer than its interval owes the rest of the
 	 * session a turn. A small update does not restart it. */
-	if (!large)
-		return;
-	ctx->lastFlushTick = GetTickCount64();
+	if (large)
+		ctx->lastFlushTick = GetTickCount64();
 	if (ctx->rectBytesSent == sentBefore)
 		return;
 
+	/* The browser shows a frame when it ends. Inside one, the server's own end
+	 * follows; what the session loop sends has only this. */
+	if (!large && inFrame)
+		return;
+
 	BYTE payload[4];
-	ctx->flushSeq++;
+	if (large)
+		ctx->flushSeq++;
 	put_u32(payload, FLUSH_FRAME_BIT | ctx->flushSeq);
 	wire_send(ctx, "FEND", payload, sizeof(payload));
 }
@@ -2878,6 +2903,7 @@ static int run_session(int sock, const char* json)
 	UINT64 statsTick = GetTickCount64();
 	const UINT64 startTick = statsTick;
 	UINT32 statsFrames = 0;
+	UINT32 statsUpdates = 0;
 	BOOL warnedNoH264 = FALSE;
 	for (;;)
 	{
@@ -2888,9 +2914,16 @@ static int run_session(int sock, const char* json)
 		if (now - statsTick >= 5000)
 		{
 			const UINT32 delta = ctx->frameCount - statsFrames;
-			fprintf(stderr, "[%s] %.1f fps (%u frames in %llums)\n", TAG,
-			        (double)delta * 1000.0 / (double)(now - statsTick), delta,
-			        (unsigned long long)(now - statsTick));
+			const UINT32 updates = ctx->updatesSeen - statsUpdates;
+			fprintf(stderr,
+			        "[%s] %.1f fps (%u frames in %llums); %.1f updates/s without H.264, "
+			        "longest gap while moving %llums\n",
+			        TAG, (double)delta * 1000.0 / (double)(now - statsTick), delta,
+			        (unsigned long long)(now - statsTick),
+			        (double)updates * 1000.0 / (double)(now - statsTick),
+			        (unsigned long long)ctx->longestGap);
+			statsUpdates = ctx->updatesSeen;
+			ctx->longestGap = 0;
 			fflush(stderr);
 			log_codec_mix(ctx);
 			statsTick = now;
@@ -2944,7 +2977,7 @@ static int run_session(int sock, const char* json)
 		 * flush interval instead of the idle one. */
 		RdpgfxClientContext* gfx = ctx->gfx;
 		paint_lock(ctx, gfx);
-		flush_pending_regions(ctx, gfx);
+		flush_pending_regions(ctx, gfx, FALSE);
 		const DWORD timeout = has_pending_regions(ctx) ? flush_interval(ctx) : 1000;
 		paint_unlock(ctx, gfx);
 		const DWORD wait = WaitForMultipleObjects(count, handles, FALSE, timeout);

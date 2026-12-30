@@ -29,6 +29,7 @@ type InboundMessage =
   | { type: "rect"; payload: ArrayBuffer }
   | { type: "rectw"; payload: ArrayBuffer }
   | { type: "copy"; payload: ArrayBuffer }
+  | { type: "frame-end" }
   | { type: "reset" }
   | { type: "close" };
 
@@ -291,6 +292,11 @@ function paint(frame: VideoFrame) {
  * Only the painting waits its turn. Decoding starts on arrival, so several
  * regions of one update are decoded side by side.
  *
+ * And what belongs to one frame is painted in one go. A dragged window is a
+ * copy and the strips it uncovered: painted as each became ready, the window
+ * moved first and dragged a stale edge behind it until the strips were
+ * decoded.
+ *
  * Ordering against video frames is not a concern: the two never cover the same
  * pixels. What the server encodes never reaches the bridge's own surface, so
  * what arrives here as a region is by construction what the video is not
@@ -298,9 +304,42 @@ function paint(frame: VideoFrame) {
  */
 let regionQueue: Promise<void> = Promise.resolve();
 
-function enqueue(paintNext: () => void | Promise<void>) {
-  regionQueue = regionQueue.then(paintNext).catch((error) => {
-    console.warn(`[rdp-direct] could not paint a region: ${error}`);
+/* What has arrived of the current frame: each step resolves to its painting. */
+let frameSteps: Promise<() => void>[] = [];
+let frameTimer: ReturnType<typeof setTimeout> | null = null;
+
+/* How long a region waits for the end of its frame. A bridge from before 1.2.1
+ * sends some with no frame around them. */
+const FRAME_END_MS = 32;
+
+function addStep(step: Promise<() => void>) {
+  // Reported when its turn comes; until then nobody is listening.
+  step.catch(() => {});
+  frameSteps.push(step);
+  frameTimer ??= setTimeout(endFrame, FRAME_END_MS);
+}
+
+function endFrame() {
+  if (frameTimer !== null) {
+    clearTimeout(frameTimer);
+    frameTimer = null;
+  }
+  if (frameSteps.length === 0) return;
+  const steps = frameSteps;
+  frameSteps = [];
+  regionQueue = regionQueue.then(async () => {
+    const ready = await Promise.allSettled(steps);
+    // No await from here on: the browser shows the canvas between tasks, and
+    // this is one.
+    for (const step of ready) {
+      try {
+        if (step.status === "rejected") throw step.reason;
+        step.value();
+        decodedCount++;
+      } catch (error) {
+        console.warn(`[rdp-direct] could not paint a region: ${error}`);
+      }
+    }
   });
 }
 
@@ -327,14 +366,12 @@ function enqueueRegion(payload: ArrayBuffer, encoded: boolean) {
         type: "image/webp",
       }),
     );
-    // Reported when its turn comes; until then nobody is listening.
-    decoding.catch(() => {});
-    enqueue(async () => {
-      const bitmap = await decoding;
-      ctx?.drawImage(bitmap, left, top);
-      bitmap.close();
-      decodedCount++;
-    });
+    addStep(
+      decoding.then((bitmap) => () => {
+        ctx?.drawImage(bitmap, left, top);
+        bitmap.close();
+      }),
+    );
   } else {
     // The raw fallback is RGBA, which is what an ImageData holds, so the
     // pixels are wrapped rather than copied.
@@ -343,10 +380,11 @@ function enqueueRegion(payload: ArrayBuffer, encoded: boolean) {
       RECT_HEADER_BYTES,
       width * height * BYTES_PER_PIXEL,
     );
-    enqueue(() => {
-      ctx?.putImageData(new ImageData(pixels, width, height), left, top);
-      decodedCount++;
-    });
+    addStep(
+      Promise.resolve(() => {
+        ctx?.putImageData(new ImageData(pixels, width, height), left, top);
+      }),
+    );
   }
 }
 
@@ -355,21 +393,22 @@ function enqueueCopy(payload: ArrayBuffer) {
   const copy = parseCopyRect(new DataView(payload), payload.byteLength);
   if (!copy) return;
   const { sourceX, sourceY, width, height, targetX, targetY } = copy;
-  enqueue(() => {
-    if (!ctx || !canvas) return;
-    ctx.drawImage(
-      canvas,
-      sourceX,
-      sourceY,
-      width,
-      height,
-      targetX,
-      targetY,
-      width,
-      height,
-    );
-    decodedCount++;
-  });
+  addStep(
+    Promise.resolve(() => {
+      if (!ctx || !canvas) return;
+      ctx.drawImage(
+        canvas,
+        sourceX,
+        sourceY,
+        width,
+        height,
+        targetX,
+        targetY,
+        width,
+        height,
+      );
+    }),
+  );
 }
 
 let statsAt = 0;
@@ -595,6 +634,11 @@ self.onmessage = async (event: MessageEvent<InboundMessage>) => {
       break;
     }
 
+    case "frame-end": {
+      endFrame();
+      break;
+    }
+
     case "avc": {
       reportStats(performance.now());
       decodeAvc(message.payload);
@@ -631,6 +675,11 @@ self.onmessage = async (event: MessageEvent<InboundMessage>) => {
       pendingChunks.length = 0;
       pendingRects.length = 0;
       regionQueue = Promise.resolve();
+      frameSteps = [];
+      if (frameTimer !== null) {
+        clearTimeout(frameTimer);
+        frameTimer = null;
+      }
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;

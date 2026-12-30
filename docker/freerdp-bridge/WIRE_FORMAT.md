@@ -66,6 +66,14 @@ aynı çözücüye verir ve çıkan resmi **çizmeden** atar. Sıra FreeRDP'nink
 aynıdır: `LC=0`'da önce `AVCF` (ana), hemen ardından `AVCX` (ek); `LC=2`'de
 yalnızca `AVCX`.
 
+### `FEND` — ve ne zaman gösterilir
+
+Tarayıcı `RECT`, `RECW` ve `CPYR`'yi geldikçe değil, `FEND` gelince **hep
+birden** çizer: sürüklenen bir pencere bir taşıma ve arkasında açılan şerittir,
+ayrı çizilirse şerit bir an eski hâliyle görünür. Bu yüzden köprü sunucunun
+karesi dışında gönderdiği bölgelerin ardından da bir `FEND` yollar (en üst biti
+1). `FEND`'siz kalan bölge 32 ms sonra yine de çizilir.
+
 ## Tarayıcı → Termix → köprü
 
 | Magic  | Payload                       | Açıklama                                                   |

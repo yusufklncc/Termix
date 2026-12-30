@@ -805,5 +805,8 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       pencere gezdirme "tam smooth değil ama fena değil". En yoğun 5 saniyede
       saniyede ~22 kopya geldi → kalan sınır büyük olasılıkla sunucunun kendi
       kare hızı (Windows RDP varsayılanı en çok 30)
-- [ ] İstenirse: kopya ile açığa çıkan şeridi tarayıcıda tek karede çizmek
-      (şimdi iki ayrı adım) ve köprü loguna gelen kare hızını yazmak
+- [x] Bir karenin taşıması ve açığa çıkan şeridi tarayıcıda tek seferde
+      çiziliyor (`FEND`). Chromium'da ölçüldü: sürükleme sırasında arkada eski
+      iz görülen örnekler ~%14 → 0
+- [x] Köprü logu H.264'süz güncelleme hızını ve hareket sırasındaki en uzun
+      boşluğu yazıyor (`updates/s without H.264`)

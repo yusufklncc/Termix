@@ -134,6 +134,12 @@ export function createRdpRenderer({
           transfer("rectw", frame.payload);
           return true;
 
+        // Everything the frame changed has arrived, so it can be shown at once.
+        // Not handled here in full: a live session also acknowledges it.
+        case "FEND":
+          worker.postMessage({ type: "frame-end" });
+          return false;
+
         // Pixels already on the canvas that moved: a scroll, a dragged window.
         case "CPYR":
           transfer("copy", frame.payload);

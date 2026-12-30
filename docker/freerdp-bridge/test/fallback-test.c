@@ -35,6 +35,8 @@ static volatile UINT64 lastFrameMs = 0;
 /* A frame the test sends behind everything else, to know the rest arrived. */
 #define FENCE 0x40000000u
 static volatile UINT32 fenceSeen = 0;
+/* Regions and copies with no frame end behind them, which a browser holds. */
+static volatile UINT32 unshown = 0;
 
 /* ---- the browser ---- */
 
@@ -85,6 +87,7 @@ static void* browser(void* arg)
 			if (header[3] != 'T')
 				WebPFree(pixels);
 			pictures++;
+			unshown++;
 			lastFrameMs = GetTickCount64();
 		}
 		else if (!memcmp(header, "CPYR", 4))
@@ -99,7 +102,10 @@ static void* browser(void* arg)
 				memcpy(canvas + ((dy + r) * W + dx) * 4u, moved + (size_t)r * w * 4u, w * 4u);
 			free(moved);
 			copies++;
+			unshown++;
 		}
+		else if (!memcmp(header, "FEND", 4))
+			unshown = 0;
 		pthread_mutex_unlock(&canvasLock);
 		if (!memcmp(header, "FEND", 4) && (read_u32(payload) & FENCE))
 			fenceSeen = read_u32(payload);
@@ -219,7 +225,7 @@ static void turn(void)
 	flush_pending_regions(g_session, &gfx);
 #else
 	paint_lock(g_session, &gfx);
-	flush_pending_regions(g_session, &gfx);
+	flush_pending_regions(g_session, &gfx, FALSE);
 	paint_unlock(g_session, &gfx);
 #endif
 }
@@ -299,6 +305,17 @@ static void finish(const char* name)
 		turn();
 		usleep(20000);
 	}
+#ifndef OLD_BRIDGE
+	if (!slowKbps)
+	{
+		usleep(50000);
+		if (unshown)
+		{
+			printf("FAIL %u updates left without the end of a frame\n", unshown);
+			failures++;
+		}
+	}
+#endif
 	static UINT32 fence = FENCE;
 	BYTE mark[4];
 	put_u32(mark, ++fence);
@@ -487,9 +504,9 @@ int main(int argc, char* argv[])
 
 	/* A command outside any frame has nobody but the session loop to send it. */
 	begin();
-	for (UINT32 i = 0; i < 40u * W; i++)
+	for (UINT32 i = 0; i < 20u * W; i++)
 		scene[i] = 0xFF00AA55;
-	draw(scene, 0, 0, W, 40);
+	draw(scene, 0, 0, W, 20);
 	gfx.UpdateSurfaces(&gfx);
 	pace(40);
 #ifndef OLD_BRIDGE

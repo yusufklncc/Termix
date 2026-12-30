@@ -799,6 +799,11 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       19 → 10,7 MB ve 61 → ~21 ms; pencere taşıma 980 → 235 KB; değişmeyen
       yenileme 2,2 MB → 0. Gerçek xrdp'de görüntü doğru, aynı hızda veri aynı,
       16 ms'de 1,5 kat veri karşılığı daha çok kare
-- [ ] Gerçek Windows: `copies N of M forwarded` satırına bak. M sıfırsa sunucu
-      kopyalama komutu göndermiyor demektir; o zaman köprünün kaydırmayı
-      kendisinin bulması gerekir
+- [x] Gerçek Windows (TİM sunucusu, `26.12.2-rdp.48`, 2014x1250): sunucu
+      kopyalama komutu gönderiyor, 236'nın 236'sı iletildi; bekleyen gönderim
+      yok; tarayıcıya 6,3 MB (sunucudan gelen 3,5 MB). Kullanıcı: iz yok,
+      pencere gezdirme "tam smooth değil ama fena değil". En yoğun 5 saniyede
+      saniyede ~22 kopya geldi → kalan sınır büyük olasılıkla sunucunun kendi
+      kare hızı (Windows RDP varsayılanı en çok 30)
+- [ ] İstenirse: kopya ile açığa çıkan şeridi tarayıcıda tek karede çizmek
+      (şimdi iki ayrı adım) ve köprü loguna gelen kare hızını yazmak

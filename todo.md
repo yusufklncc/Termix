@@ -755,3 +755,30 @@ Faz 2 veya 3'e geçmeden önce durumu sorulacak:
 6. Yeni UI metni i18n anahtarı olarak, hard-code string yok
 7. Conventional commit, küçük parçalar
 8. Emin olunmayan yerde tahmin yok — sor
+
+## Faz 15 — Upstream 26.12.2 (dal `upgrade/26.12.2`, 2026-12-30)
+
+Bütün denetimler testlab'de (10.77.20.145) koştu, WSL'de değil.
+
+- [x] 6 dosyada çakışma. Kalıcı farklar: `build-plugins.cjs` önce fork
+      eklentilerini derler, sonra sabitlenmişleri paralel indirir;
+      `ctx-probe.ts`'te önce upstream'in bağlı sunucu yoklaması, sonra bizim
+      VPN/proxy yoklamamız; `host-feature-tabs.tsx`'te boş sekme gizli kalır
+- [x] Bulundu ve düzeltildi (**rdp.46'da da vardı**): tarayıcıdan kapatılan
+      Direct RDP/desktop-stream oturumu host'u "çevrimiçi" bırakıyordu.
+      Çekirdek, soketin kimliğini eklentinin kapanış işleyicisinden önce iptal
+      ediyordu (`no valid actor`) → soketlere de isteklerdeki 30 sn'lik pay
+      (`sandbox/bridge.ts`). Upstream'in testindeki "hemen iptal" beklentisi
+      buna göre değişti; **birleştirmede çakışabilir**
+- [x] Bulundu ve düzeltildi: giriş betiği `/app/html`'deki 3.605 dosyanın
+      sahibini gereksizce yeniden yazıyordu. ZFS üstündeki Docker'da her biri
+      ~300 ms → yeni konteyner dakikalarca açılmıyordu, şimdi ~2 sn
+- [x] Bulundu ve düzeltildi: `test:plugins` temiz kopyada rdp-direct'te
+      düşüyordu (üretilen worker dosyası yok); Jenkins'in eski çalışma alanı
+      bunu gizliyordu
+- [x] Uçtan uca: temiz kurulum ve `26.11.3-rdp.46` verisinden yükseltme;
+      host, girişler, eklenti ayarları birebir aynı. `KILL` yetkisi olmayan
+      eski compose ile de çalışıyor, yalnız kapanış ~6 sn
+- [x] Tarayıcıda: ilk kurulum, host düzenleyici (Direct RDP, VPN), VPN sayfası
+- [ ] Gerçek donanımda denenmedi: Windows'a Direct RDP, gerçek VPN
+- [ ] Görsel: düzenleyicide VPN satırı öbür satırlardan biraz solda başlıyor

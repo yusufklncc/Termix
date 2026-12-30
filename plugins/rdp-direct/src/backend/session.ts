@@ -165,11 +165,19 @@ export async function runSession({
   // process, so every call on it crosses one.
   const writer =
     await ctx.services.get<Partial<RecordingsWriter>>("recordings.writer");
-  if (
-    typeof writer.enabledFor === "function" &&
+  // And from another process every method looks like it is there: with the
+  // plugin switched off the call itself is what fails, and a session that
+  // cannot be recorded is still a session.
+  const record =
+    typeof writer?.enabledFor === "function" &&
     typeof writer.createFinished === "function" &&
-    (await writer.enabledFor(hostId))
-  ) {
+    (await Promise.resolve(writer.enabledFor(hostId)).catch((error) => {
+      ctx.log.info(
+        `Not recording this session: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }));
+  if (record) {
     recorder = await startRecording({
       ctx,
       recordings: writer as RecordingsWriter,

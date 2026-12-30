@@ -823,3 +823,11 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
   kare başına bir olay veriyor: 180 Hz ekranda saniyede tam 180);
   `BRIDGE_GFX_SUSPEND_ACK` ve hareket hâlinde kayıplı kare (sunucu 30 fps
   tavanında, bekleyen veri yok)
+- [x] `rdp.50` gerilemesi (kullanıcı fark etti): `FACK` çizimden sonra gelince
+      köprü tarayıcıyı "geride" sayıp kopyaları bırakıyor, bütün pencereyi
+      resim olarak yolluyordu → ~10 Mbit hatta 30 yerine 8 kare/sn. Kopya artık
+      hiç bırakılmıyor. Test düzeneği bunu ancak Termix'in sınırsız tamponu
+      taklit edilince üretti (`--slow-link 10000`: 6,4 → 23,7 kare/sn)
+- [x] Oturum kaydı eklentisi kapalıyken Direct RDP hiç açılmıyordu
+- Kullanıcının tarayıcısı ile Termix arası ~10 Mbit ölçüldü; Termix'in kendisi
+  80 MB/sn'den fazla taşıyor (1-2 ms). Hattın nerede daraldığı bilinmiyor

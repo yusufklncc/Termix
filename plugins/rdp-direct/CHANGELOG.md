@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.3
+
+### Fixed
+
+- Dragging a window over a link of about 10 Mbit fell from 30 frames a second
+  to 8 with 1.2.2. The bridge stopped forwarding copies while the browser was
+  behind and sent the whole window as a picture instead, which kept it behind.
+  Needs the matching bridge image.
+- Direct RDP did not open at all with the Session Recording plugin switched
+  off.
+
 ## 1.2.2
 
 ### Changed

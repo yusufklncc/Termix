@@ -1576,10 +1576,11 @@ static void forward_copy(termixContext* ctx, const RDPGFX_SURFACE_TO_SURFACE_PDU
 		if (width * height < MIN_COPY_PIXELS)
 			continue;
 
+		/* Also, and above all, when the browser is behind. Twelve bytes are
+		 * never what holds a link up, and without them the whole window goes
+		 * out as a picture: on a 10 Mbit link one late answer then made every
+		 * later step ten times larger, and the session never caught up. */
 		ctx->copiesOffered++;
-		if (browser_is_behind(ctx, GetTickCount64()))
-			continue;
-
 		const size_t stride = (size_t)ctx->shadowWidth * 4u;
 		for (UINT32 n = 0; n < height; n++)
 		{

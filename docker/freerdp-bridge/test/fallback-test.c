@@ -41,22 +41,91 @@ static volatile UINT32 unshown = 0;
  * uncovers something, so each is a window shown moved with its old edge. */
 static BOOL copyAlone = FALSE;
 static volatile UINT32 bareCopies = 0;
+/* Frames that changed the canvas, and the longest it stood still. */
+static volatile UINT32 shown = 0;
+static double shownAt = 0, longestStill = 0;
+static double nowMs(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
 
 /* ---- the browser ---- */
+
+/*
+ * What sits between the bridge and a browser: Termix takes everything at once
+ * and holds what the link has not carried yet. So a slow link never blocks the
+ * bridge; all it sees is that the answers come late.
+ */
+static BYTE* held = NULL;
+static size_t heldSize = 0, heldAt = 0, heldRoom = 0;
+static BOOL heldEnd = FALSE;
+static pthread_mutex_t heldLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t heldMore = PTHREAD_COND_INITIALIZER;
+
+static void* relay(void* arg)
+{
+	(void)arg;
+	static BYTE chunk[256 * 1024];
+	for (;;)
+	{
+		const ssize_t n = recv(peer, chunk, sizeof(chunk), 0);
+		pthread_mutex_lock(&heldLock);
+		if (n <= 0)
+			heldEnd = TRUE;
+		else
+		{
+			if (heldAt == heldSize)
+				heldAt = heldSize = 0;
+			if (heldSize + (size_t)n > heldRoom)
+			{
+				heldRoom = (heldSize + (size_t)n) * 2;
+				held = realloc(held, heldRoom);
+			}
+			memcpy(held + heldSize, chunk, (size_t)n);
+			heldSize += (size_t)n;
+		}
+		pthread_cond_signal(&heldMore);
+		pthread_mutex_unlock(&heldLock);
+		if (n <= 0)
+			return NULL;
+	}
+}
 
 static BOOL take(void* buffer, size_t length)
 {
 	BYTE* p = buffer;
+	static double due = 0; /* when the link is free again */
 	while (length)
 	{
-		const size_t want = slowKbps && length > 4096 ? 4096 : length;
-		const ssize_t n = recv(peer, p, want, 0);
-		if (n <= 0)
+		pthread_mutex_lock(&heldLock);
+		while (heldAt == heldSize && !heldEnd)
+			pthread_cond_wait(&heldMore, &heldLock);
+		size_t n = heldSize - heldAt;
+		if (!n)
+		{
+			pthread_mutex_unlock(&heldLock);
 			return FALSE;
-		if (slowKbps)
-			usleep((useconds_t)((UINT64)n * 8000u / (UINT32)slowKbps));
+		}
+		if (n > length)
+			n = length;
+		if (slowKbps && n > 4096)
+			n = 4096;
+		memcpy(p, held + heldAt, n);
+		heldAt += n;
+		pthread_mutex_unlock(&heldLock);
 		p += n;
-		length -= (size_t)n;
+		length -= n;
+		if (slowKbps)
+		{
+			struct timespec t;
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			const double now = (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+			due = (due > now ? due : now) + (double)n * 8.0 / slowKbps;
+			if (due - now > 1.0)
+				usleep((useconds_t)((due - now) * 1000.0));
+		}
 	}
 	return TRUE;
 }
@@ -115,6 +184,14 @@ static void* browser(void* arg)
 			if (copyAlone)
 				bareCopies++;
 			copyAlone = FALSE;
+			if (unshown)
+			{
+				const double at = nowMs();
+				if (shownAt && at - shownAt > longestStill)
+					longestStill = at - shownAt;
+				shownAt = at;
+				shown++;
+			}
 			unshown = 0;
 		}
 		pthread_mutex_unlock(&canvasLock);
@@ -187,12 +264,6 @@ static UINT gdi_copy(RdpgfxClientContext* c, const RDPGFX_SURFACE_TO_SURFACE_PDU
  * preparing the scenes is the test's own cost. */
 static double inBridge, longest;
 static UINT32 updates;
-static double nowMs(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
-}
 static void draw(const UINT32* from, UINT32 x, UINT32 y, UINT32 w, UINT32 h)
 {
 	RDPGFX_SURFACE_COMMAND cmd = { 0 };
@@ -295,6 +366,8 @@ static void begin(void)
 	startAt = GetTickCount64();
 	inBridge = longest = 0;
 	updates = 0;
+	shown = 0;
+	shownAt = longestStill = 0;
 }
 static void pace(UINT32 ms)
 {
@@ -310,6 +383,8 @@ static void pace(UINT32 ms)
 static void finish(const char* name)
 {
 	const UINT64 drawn = GetTickCount64() - startAt;
+	const double perSecond = drawn ? shown * 1000.0 / (double)drawn : 0.0;
+	const double still = longestStill;
 	/* Everything owed goes out, and the browser catches up. */
 	for (int i = 0; i < 200 && has_pending_regions(g_session); i++)
 	{
@@ -371,9 +446,9 @@ static void finish(const char* name)
 	}
 #endif
 	printf("%-4s %-28s %8llu KB  %5u pictures %4u copies  %6.1f ms/update (max %5.1f)  "
-	       "behind %4llu ms  wrong %u\n",
+	       "behind %4llu ms  shown %5.1f/s, still %4.0f ms  wrong %u\n",
 	       ok ? "ok" : "FAIL", name, (unsigned long long)(sent / 1024u), pics, cps,
-	       updates ? inBridge / updates : 0.0, longest, (unsigned long long)settled, wrong);
+	       updates ? inBridge / updates : 0.0, longest, (unsigned long long)settled, perSecond, still, wrong);
 	fflush(stdout);
 }
 
@@ -388,11 +463,6 @@ int main(int argc, char* argv[])
 	int pair[2];
 	socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
 	peer = pair[1];
-	if (slowKbps)
-	{
-		const int small = 65536;
-		setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
-	}
 
 	termixContext* ctx = calloc(1, sizeof(termixContext));
 	ctx->sock = pair[0];
@@ -428,6 +498,8 @@ int main(int argc, char* argv[])
 
 	pthread_t reader;
 	pthread_create(&reader, NULL, browser, NULL);
+	pthread_t link;
+	pthread_create(&link, NULL, relay, NULL);
 
 	UINT32* desk = page(0);
 	begin();
@@ -545,6 +617,51 @@ int main(int argc, char* argv[])
 		pace(4);
 	}
 	finish("window thrown about");
+
+	/*
+	 * A large window over a busy desktop at the rate Windows sends it, which
+	 * is about what a 10 Mbit link carries: 30 steps a second, each uncovering
+	 * some 30 KB once compressed, and 150 KB for the window itself. Those are
+	 * the sizes a real session logged. Run with --slow-link 10000, it starts
+	 * behind a full repaint, and whether it recovers is the point.
+	 */
+	{
+		const UINT32 bw = 900, bh = 600;
+		UINT32 bx = 0, by = 0;
+		for (UINT32 i = 0; i < W * H; i++)
+			desk[i] = 0xFF303040u + (noise(i * 2654435761u + 1u) >> 13) % 4u * 0x00201810u;
+		memcpy(scene, desk, (size_t)W * H * 4u);
+		for (UINT32 y = 0; y < bh; y++)
+			for (UINT32 x = 0; x < bw; x++)
+				scene[y * W + x] = desk[((y + 300) % H) * W + x] ^ 0x00808080;
+		begin();
+		draw(scene, 0, 0, W, H);
+		timed_end_frame();
+		for (int i = 0; i < 150; i++)
+		{
+			const int leg = i % 20;
+			const UINT32 nx = leg < 10 ? bx + 90 : bx - 90, ny = leg < 10 ? by + 40 : by - 40;
+			move(bx, by, bw, bh, nx, ny);
+			memcpy(scene, desk, (size_t)W * H * 4u);
+			if (leg < 10)
+			{
+				draw(scene, bx, by, bw, 40);
+				draw(scene, bx, by, 90, bh);
+			}
+			else
+			{
+				draw(scene, bx, ny + bh, bw, 40);
+				draw(scene, nx + bw, by, 90, bh);
+			}
+			timed_end_frame();
+			bx = nx;
+			by = ny;
+			pace(33);
+		}
+		finish("large window, 30 steps/s");
+		free(desk);
+		desk = page(at);
+	}
 
 	/* A command outside any frame has nobody but the session loop to send it. */
 	begin();

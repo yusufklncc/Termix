@@ -29,7 +29,10 @@ import { setFrameTransport } from "@/lib/plugin-transport";
 import { setPluginSummaries } from "@/plugin-host/plugin-store";
 import type { PluginSummary } from "@/api/plugins-api";
 import { setPluginThemes } from "@/look/theme-registry";
-import { websocketAuthProtocols } from "@/lib/ws-auth";
+import {
+  setFrameDefaultOrigin,
+  type WebSocketConnectionTarget,
+} from "@/lib/connection-origin";
 import {
   FRAME_CHANNEL,
   type FrameInit,
@@ -40,7 +43,12 @@ import {
 } from "./protocol";
 import { FramePort } from "./rpc";
 import { connectFrameCapture } from "@/diagnostics/capture";
-import { createFrameFetch, createFrameXhr } from "./net";
+import {
+  createFrameFetch,
+  createFrameWsUrl,
+  createFrameXhr,
+  installFrameIframeAuth,
+} from "./net";
 import { connectShims, frameLocalStorage } from "./shims";
 import {
   createFrameApp,
@@ -49,6 +57,7 @@ import {
   whenFrameComponent,
 } from "./frame-app";
 import { createFrameBridge } from "./frame-bridge";
+import { installFrameToasts } from "./frame-toasts";
 import { getFrameState, setFrameState } from "./frame-store";
 import { createFrameDataSource, receiveDataSlot } from "./frame-data-slots";
 import { setFrameDataSource } from "@/components/data-view/data-source";
@@ -56,12 +65,14 @@ import { FrameHooks } from "./frame-hooks";
 import { setForeignRuntime } from "@/components/foreign/foreign-runtime";
 import { createForeignRuntime, receiveForeignEvent } from "./foreign-client";
 import { focusEdge, watchEdges } from "./frame-edges";
+import { focusGranted, watchFocusRequests } from "./frame-focus";
 import { withPluginScope } from "@/plugin-host/scope";
 import { FrameRoot, setFrameProps, type FrameFit } from "./frame-root";
 import { setShellScrollEmitter, setShellViewport } from "./shell-scroll";
 import { setFrameCoverEmitter } from "./frame-cover";
 import { whenFrameShown } from "./frame-paint";
-import { markFrameDesktop } from "./frame-desktop";
+import { connectFrameLinkedServer, markFrameDesktop } from "./frame-desktop";
+import { createFrameRemoteApi } from "./frame-remote-api";
 
 /** Time for overlay effects to run before the frame reports its live work. */
 const OVERLAY_SETTLE_MS = 50;
@@ -146,6 +157,24 @@ function applyTheme(theme: FrameTheme) {
   ]);
 }
 
+/** What the frame installs before the shell answers init. */
+export function startFrameServices(
+  call: (method: string, ...args: unknown[]) => Promise<unknown>,
+  emit: (name: string, data: unknown) => void,
+) {
+  // The plugin's toasts are drawn by the shell; this frame has no Toaster.
+  installFrameToasts(call);
+  // Data slots this plugin owns get their values from the shell.
+  setFrameDataSource(createFrameDataSource(call));
+  // Other plugins' parts are placeholders the shell draws over.
+  const foreign = createForeignRuntime({
+    call,
+    emit,
+  });
+  setForeignRuntime(foreign);
+  return foreign;
+}
+
 async function boot() {
   const params = readParams();
   const parent = window.parent;
@@ -174,14 +203,9 @@ async function boot() {
   connectFrameCapture((batch) => port.emit("diag", batch));
 
   const call = (method: string, ...args: unknown[]) => port.call(method, args);
-  // Data slots this plugin owns get their values from the shell.
-  setFrameDataSource(createFrameDataSource(call));
-  // Other plugins' parts are placeholders the shell draws over.
-  const foreign = createForeignRuntime({
-    call,
-    emit: (name, data) => port.emit(name, data),
-  });
-  setForeignRuntime(foreign);
+  const foreign = startFrameServices(call, (name, data) =>
+    port.emit(name, data),
+  );
 
   parent.postMessage(
     { ch: FRAME_CHANNEL, t: "hello", role: params.role, key: params.key },
@@ -213,11 +237,18 @@ async function boot() {
     saveStorage: (name, value) => port.emit("storage", { key: name, value }),
     openUrl: (url) => void port.call("openUrl", [url]),
     download: (blob, name) => void port.call("download", [blob, name]),
+    apiRoot: `${baseUrl.replace(/\/+$/, "")}/plugin-api/${pluginId}`,
+    downloadUrl: (path, name) =>
+      void port.call("download.url", [path, name]).catch(() => {}),
     writeClipboard: async (text) => {
       await port.call("clipboard.write", [text]);
     },
     readClipboard: async () =>
       String((await port.call("clipboard.read", [])) ?? ""),
+    readClipboardItems: async () => {
+      const items = await port.call("clipboard.readItems", []);
+      return Array.isArray(items) ? items : [];
+    },
   });
 
   const frameFetch = createFrameFetch({
@@ -232,6 +263,13 @@ async function boot() {
   });
   window.fetch = frameFetch;
   window.XMLHttpRequest = createFrameXhr(frameFetch);
+  installFrameIframeAuth({
+    pluginId,
+    baseUrl,
+    token: currentToken,
+    peekToken: () =>
+      token && token.expiresAt - Date.now() > 60_000 ? token.value : null,
+  });
 
   const apiRoot = `${baseUrl.replace(/\/+$/, "")}/plugin-api/${pluginId}`;
   const api: AxiosInstance = axios.create({
@@ -251,10 +289,20 @@ async function boot() {
   };
   const pluginFetch = (path: string, init: RequestInit = {}) =>
     frameFetch(`${apiRoot}${path.startsWith("/") ? path : `/${path}`}`, init);
-  const wsUrl = async (path: string) => ({
-    url: `${baseUrl.replace(/^http/, "ws").replace(/\/+$/, "")}/plugin-ws/${pluginId}${path.startsWith("/") ? path : `/${path}`}`,
-    protocols: websocketAuthProtocols(await currentToken()),
+  const wsUrl = createFrameWsUrl({
+    pluginId,
+    baseUrl,
+    token: currentToken,
+    remote: (path) =>
+      port.call("ws.remote", [
+        path,
+      ]) as Promise<WebSocketConnectionTarget | null>,
   });
+  setFrameDefaultOrigin(() => port.call("desktop.connectionOrigin"));
+  connectFrameLinkedServer((method, args) => port.call(method, args));
+  const remoteApi = createFrameRemoteApi((method, args) =>
+    port.call(method, args),
+  );
   setFrameTransport({
     api: (id) => {
       ownOnly(id);
@@ -264,9 +312,9 @@ async function boot() {
       ownOnly(id);
       return pluginFetch(path, init);
     },
-    wsUrl: (id, path) => {
+    wsUrl: (id, path, options) => {
       ownOnly(id);
-      return wsUrl(path);
+      return wsUrl(path, options);
     },
   });
 
@@ -368,6 +416,7 @@ async function boot() {
     unregister: (rid) => port.emit("unregister", { rid }),
     call,
     api: api as never,
+    remoteApi: remoteApi as never,
     fetch: pluginFetch,
     wsUrl: wsUrl as never,
     guest: init.guest,
@@ -427,12 +476,18 @@ async function boot() {
     if (!component) {
       throw new Error(`${pluginId} has no view "${params.key ?? ""}"`);
     }
+    // The view focusing its own element while the shell holds focus asks
+    // the shell to hand focus to this frame.
+    watchFocusRequests(() => port.emit("focusRequest"));
     root.render(
       createElement(FrameRoot, {
         fit: params.fit,
         component: component as ComponentType<Record<string, unknown>>,
         onSize: (size: { width: number; height: number }) =>
           port.emit("size", size),
+        onFieldLabels: params.key?.startsWith("hostSection:")
+          ? (labels: string) => port.emit("fieldLabels", labels)
+          : undefined,
         onDrawn: params.drawn
           ? (drawn: boolean) => port.emit("drawn", { drawn })
           : undefined,
@@ -511,6 +566,10 @@ async function boot() {
       return;
     }
     if (receiveForeignEvent(name, data)) return;
+    if (name === "focusGranted") {
+      focusGranted();
+      return;
+    }
     if (name === "focusEdge") {
       focusEdge(data === "last" ? "last" : "first", (dir) =>
         port.emit("focusOut", { dir }),

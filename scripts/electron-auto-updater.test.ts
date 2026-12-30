@@ -24,6 +24,7 @@ const updates = require("../electron/auto-updater.cjs") as {
     install: () => boolean;
     setMode: (mode: string) => Record<string, unknown>;
   };
+  progressPatch: (progress: unknown) => Record<string, unknown>;
 };
 
 function release(tag: string, assets: string[], extra = {}) {
@@ -338,6 +339,68 @@ describe("createUpdater", () => {
     expect(updater.install()).toBe(true);
   });
 
+  it("sends download progress with bytes, total and speed", async () => {
+    const { auto, updater, sent } = setup();
+    await updater.check();
+    auto.downloadUpdate = vi.fn(async () => {
+      auto.emit("download-progress", {
+        percent: 42.6,
+        transferred: 52_428_800,
+        total: 123_000_000,
+        bytesPerSecond: 3_145_728.4,
+        delta: 1024,
+      });
+      auto.emit("download-progress", {
+        percent: 100.4,
+        transferred: 123_000_000,
+        total: 123_000_000,
+        bytesPerSecond: 4_000_000,
+      });
+      auto.emit("update-downloaded", {
+        version: "26.10.2",
+        downloadedFile: "/cache/Termix-Setup.exe",
+      });
+    });
+    const start = sent.length;
+    expect((await updater.download()).status).toBe("downloaded");
+
+    const states = sent.slice(start);
+    expect(states[0]).toMatchObject({
+      status: "downloading",
+      progress: 0,
+      transferred: null,
+      total: null,
+      bytesPerSecond: null,
+    });
+    expect(states[1]).toMatchObject({
+      status: "downloading",
+      progress: 43,
+      transferred: 52_428_800,
+      total: 123_000_000,
+      bytesPerSecond: 3_145_728,
+    });
+    expect(states[2]).toMatchObject({ progress: 100, bytesPerSecond: 4e6 });
+    expect(states.at(-1)).toMatchObject({
+      status: "downloaded",
+      bytesPerSecond: null,
+    });
+  });
+
+  it("ignores progress numbers it can not use", () => {
+    expect(
+      updates.progressPatch({
+        percent: Number.NaN,
+        transferred: -1,
+        total: "x",
+      }),
+    ).toEqual({
+      progress: 0,
+      transferred: null,
+      total: null,
+      bytesPerSecond: null,
+    });
+  });
+
   it("downloads on its own in automatic mode", async () => {
     const { auto, updater } = setup("auto", "automatic");
     await updater.check();
@@ -390,7 +453,7 @@ describe("createUpdater", () => {
     expect(updater.install()).toBe(false);
   });
 
-  it("refuses a release whose signature fails", async () => {
+  it("refuses a release whose signature fails but links its page", async () => {
     const bad = Object.assign(new Error("bad"), { code: "signature" });
     const { auto, updater } = setup(
       "auto",
@@ -399,8 +462,17 @@ describe("createUpdater", () => {
         throw bad;
       }),
     );
-    expect((await updater.check()).status).toBe("error");
+    const state = await updater.check();
+    expect(state).toMatchObject({
+      kind: "manual",
+      status: "available",
+      error: "The update did not pass the signature check",
+    });
+    expect(state.releaseUrl).toMatch(
+      /^https:\/\/github\.com\/Termix-SSH\/Termix\/releases\/tag\/v/,
+    );
     expect(auto.checkForUpdates).not.toHaveBeenCalled();
+    expect((await updater.download()).status).toBe("available");
     expect(updater.install()).toBe(false);
   });
 

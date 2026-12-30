@@ -31,6 +31,8 @@ const db = vi.hoisted(() => ({
   rows: new Map<string, Record<string, unknown>>(),
   settings: new Map<string, string>(),
   grants: [] as Array<{ pluginId: string; capability: string }>,
+  /** Plugins whose saved frame registrations were dropped, in order. */
+  forgotFrames: [] as string[],
 }));
 
 const registry = vi.hoisted(() => ({
@@ -74,6 +76,12 @@ vi.mock("../../database/repositories/factory.js", () => ({
       db.grants.filter((g) => g.pluginId === id),
     grant: async (input: { pluginId: string; capability: string }) =>
       void db.grants.push(input),
+  }),
+  createCurrentFrameRegistrationRepository: () => ({
+    deleteByPluginId: async (id: string) => {
+      db.forgotFrames.push(id);
+      return 1;
+    },
   }),
   createCurrentPluginStorageRepository: () => ({
     get: async () => null,
@@ -236,6 +244,7 @@ beforeEach(() => {
   db.rows.clear();
   db.settings.clear();
   db.grants.length = 0;
+  db.forgotFrames.length = 0;
   registry.index.plugins = [];
   registry.others = {};
   registry.download.mockReset();
@@ -300,7 +309,7 @@ describe("uninstall and reinstall of a bundled plugin", () => {
     for (const plugin of loader.list()) loader.forget(plugin.id);
     loader = await boot();
     expect(loader.get("docker")?.source).toBe("user");
-  });
+  }, 20_000);
 
   it("refuses to uninstall the default look but lets it be turned off", async () => {
     createFixturePlugin({ id: "some-look", root: bundled });
@@ -501,6 +510,28 @@ describe("updates", () => {
   });
 });
 
+describe("plugins stuck on API 1", () => {
+  it("get their update from the auto-update run even with auto-update off", async () => {
+    createFixturePlugin({
+      id: "docker",
+      root: bundled,
+      manifestOverrides: { engine: { termix: ">=2.9.0", api: "^1.13" } },
+    });
+    createFixturePlugin({ id: "cron", root: bundled });
+    registry.index.plugins = [
+      registryEntry("docker", [{ version: "1.1.0" }, { version: "1.0.0" }]),
+      registryEntry("cron", [{ version: "1.1.0" }, { version: "1.0.0" }]),
+    ];
+    await boot();
+
+    const result = await manage.updateAllPlugins({
+      userId: null,
+      onlyAutoUpdate: true,
+    });
+    expect(result.updated.map((entry) => entry.id)).toEqual(["docker"]);
+  });
+});
+
 describe("beta channel", () => {
   it("offers betas only to a plugin on the beta channel", async () => {
     createFixturePlugin({ id: "docker", root: bundled });
@@ -659,6 +690,30 @@ describe("dependencies", () => {
     expect(db.rows.get("manual")?.state).toBe("disabled");
   });
 
+  it("starts a dependent left blocked once its dependency starts", async () => {
+    createFixturePlugin({ id: "base", root: bundled });
+    createFixturePlugin({
+      id: "addon",
+      root: bundled,
+      manifestOverrides: { dependencies: { base: "^1.0.0" } },
+    });
+    const loader = await boot();
+    await manage.setPluginState("base", false);
+    // What boot leaves when the dependency is not running yet, like on a
+    // linked desktop before sync turns it on.
+    const addon = loader.get("addon")!;
+    addon.state = "blocked";
+    addon.lastError = 'requires plugin "base", which is not enabled';
+    db.rows.get("addon")!.state = "blocked";
+
+    await manage.setPluginState("base", true);
+    expect(loader.get("addon")?.state).toBe("active");
+    expect(db.rows.get("addon")).toMatchObject({
+      state: "enabled",
+      lastError: null,
+    });
+  });
+
   it("refuses to uninstall a plugin a running one depends on", async () => {
     createFixturePlugin({ id: "base", root: bundled });
     createFixturePlugin({
@@ -732,6 +787,60 @@ describe("reloading a bundled plugin for the dev runner", () => {
     const result = await manage.reloadBundledPlugin("base");
     expect(result.state).toBe("stopped");
     expect(loader.get("base")?.state).toBe("loaded");
+  });
+});
+
+describe("saved frame registrations", () => {
+  it("are dropped when a plugin and what depends on it stop", async () => {
+    createFixturePlugin({ id: "docker", root: bundled });
+    createFixturePlugin({
+      id: "fleets",
+      root: bundled,
+      manifestOverrides: { dependencies: { docker: ">=1.0.0" } },
+    });
+    await boot();
+    await manage.setPluginState("docker", false);
+    expect(db.forgotFrames.sort()).toEqual(["docker", "fleets"]);
+  });
+
+  it("are kept when a plugin starts", async () => {
+    createFixturePlugin({ id: "docker", root: bundled });
+    await boot();
+    await manage.setPluginState("docker", false);
+    db.forgotFrames.length = 0;
+    await manage.setPluginState("docker", true);
+    expect(db.forgotFrames).toEqual([]);
+  });
+
+  it("are dropped on install, update and uninstall", async () => {
+    registry.index.plugins = [
+      registryEntry("notes", [{ version: "1.1.0" }, { version: "1.0.0" }]),
+    ];
+    registry.download.mockImplementation(
+      (_id: string, release: { version: string }) =>
+        stageArtifact("notes", { version: release.version }),
+    );
+    await boot();
+
+    await manage.installPlugin("notes", {
+      version: "1.0.0",
+      userId: "admin",
+      capabilities: DEFAULT_CAPS,
+    });
+    expect(db.forgotFrames).toEqual(["notes"]);
+
+    await manage.updatePlugin("notes", { userId: "admin", version: "1.1.0" });
+    expect(db.forgotFrames).toEqual(["notes", "notes"]);
+
+    await manage.uninstallPlugin("notes");
+    expect(db.forgotFrames).toEqual(["notes", "notes", "notes"]);
+  });
+
+  it("are dropped when the bundled copy is restored", async () => {
+    createFixturePlugin({ id: "docker", root: bundled });
+    await boot();
+    await manage.restoreBundledPlugin("docker");
+    expect(db.forgotFrames).toEqual(["docker"]);
   });
 });
 

@@ -296,6 +296,8 @@ export interface PluginSummary {
   provenance?: PluginProvenance | null;
   /** A linked server decides whether it runs here. Admins only. */
   managedByServer?: boolean;
+  /** Turned off on this linked desktop only; the server still runs it. */
+  offOnThisDevice?: boolean;
 }
 
 export async function getPlugins(): Promise<PluginSummary[]> {
@@ -623,6 +625,8 @@ export interface PluginProcessReport {
     rssMb: number | null;
   }>;
   totalMb: number;
+  /** cgroup: the container's working set. rss: Termix and plugin RSS summed. */
+  totalSource: "cgroup" | "rss";
   pluginsMb: number;
   running: number;
   limitMb: number;

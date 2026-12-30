@@ -25,6 +25,7 @@ import { hasCapability } from "../permissions.js";
 import { buildChildFlags, DEFAULT_HEAP_MB } from "./capability-flags.js";
 import { NO_NETWORK_ENV } from "./child/guards.js";
 import { PluginBridge } from "./bridge.js";
+import { containerHeadroomMb } from "./memory.js";
 import { getSpawner, type SpawnedChild } from "./spawn.js";
 import { SandboxTokenStore } from "./tokens.js";
 import { isPassableEnv } from "./launcher/policy.js";
@@ -62,6 +63,18 @@ export function waitOutFleetStall(
   );
 }
 
+/**
+ * Whether a health check came so late that the machine slept or core was
+ * paused (a laptop lid, macOS App Nap). The plugins were paused with it, so
+ * the quiet time is not theirs.
+ */
+export function healthTickLate(
+  sinceLastTick: number,
+  interval: number,
+): boolean {
+  return sinceLastTick > interval * 3;
+}
+
 let lastFleetStallLog = 0;
 function noteFleetStall(stale: number, ready: number): void {
   const now = Date.now();
@@ -85,6 +98,12 @@ const LOG_LINES_PER_MINUTE = 200;
  * the page's look. Waking a process there would slow every login or connect,
  * so these plugins stay up.
  */
+/** Room a starting plugin needs under the container's memory limit. */
+const START_HEADROOM_MB = 120;
+/** A plugin used more recently than this is never stopped to make room. */
+const MAKE_ROOM_QUIET_MS = 5_000;
+const MAKE_ROOM_PING_MS = 1_000;
+
 const KEEP_ON_CAPABILITIES = new Set([
   "auth:provide",
   "auth:policy",
@@ -112,6 +131,7 @@ export interface SandboxConfig {
   healthTimeoutMs?: number;
   cpuWindowMs?: number;
   backoffStartMs?: number;
+  makeRoomQuietMs?: number;
   /** Where the child runtime lives; tests point this at a fresh build. */
   paths?: { runtime: string; harden: string; reads: string[] };
 }
@@ -294,6 +314,7 @@ class PluginProcess {
   startError: string | null = null;
   private starting: Promise<boolean> | null = null;
   private stopDone: Promise<void> | null = null;
+  private exitDone: Promise<void> | null = null;
   private crashes: number[] = [];
   private backoffMs = 0;
   private notBefore = 0;
@@ -302,6 +323,7 @@ class PluginProcess {
   private lastCpu: { at: number; micros: number } | null = null;
   private overCpuSince = 0;
   private lastPong = 0;
+  private lastHealthAt = 0;
   private stopping = false;
   private logCount = 0;
   private logWindow = 0;
@@ -335,6 +357,8 @@ class PluginProcess {
       stale: number;
       ready: number;
     } = () => ({ stale: 0, ready: 0 }),
+    /** Frees memory for this start in a container that is nearly full. */
+    private readonly makeRoom: () => Promise<void> = async () => {},
   ) {
     this.staticReason = config.alwaysOn.has(spec.manifest.id)
       ? "TERMIX_PLUGIN_ALWAYS_ON"
@@ -435,6 +459,8 @@ class PluginProcess {
     this.starting = (async () => {
       // A request that came in while it stopped starts it once it is down.
       if (this.stopDone) await this.stopDone;
+      if (this.exitDone) await this.exitDone;
+      if (this.state === "failed") return false;
       const wait = this.notBefore - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       try {
@@ -445,7 +471,12 @@ class PluginProcess {
         const why = explainStartError(this.id, (error as Error).message);
         this.startError = why;
         this.log("error", `did not start: ${why}`);
+        // A failed init or activate, or its timeout, leaves the process
+        // running; cleanup only lets go of it, so end it here or every retry
+        // leaves one more behind.
+        const child = this.child;
         await this.onExit(null, null, why);
+        child?.kill();
         return false;
       } finally {
         this.starting = null;
@@ -476,6 +507,8 @@ class PluginProcess {
     this.durable?.beginRun();
     this.stopping = false;
     this.startedAt = Date.now();
+    await this.makeRoom();
+    if (this.stopping) throw new Error("turned off while it was starting");
     const manifest = this.spec.manifest;
     const paths = this.config.paths;
     const flags = buildChildFlags({
@@ -502,7 +535,11 @@ class PluginProcess {
     });
     this.child = child;
     child.onOutput((stream, line) => this.output(stream, line));
-    child.onExit((code, signal) => void this.onExit(code, signal));
+    // A process that failed to start exits after the next one may already be
+    // starting; only the current one's exit counts.
+    child.onExit((code, signal) => {
+      if (this.child === child) void this.onExit(code, signal);
+    });
 
     const { ctx, handle } = this.spec.makeContext();
     this.handle = handle;
@@ -533,7 +570,6 @@ class PluginProcess {
     this.readyMs = Date.now() - this.startedAt;
     this.lastPong = Date.now();
     this.touch();
-    this.backoffMs = 0;
     this.startHealth();
     this.log("info", `ready in ${this.readyMs} ms`);
   }
@@ -542,6 +578,7 @@ class PluginProcess {
     if (this.healthTimer) clearInterval(this.healthTimer);
     this.lastCpu = null;
     this.overCpuSince = 0;
+    this.lastHealthAt = Date.now();
     this.healthTimer = setInterval(
       () => void this.health(),
       this.config.healthIntervalMs ?? HEALTH_INTERVAL_MS,
@@ -554,18 +591,30 @@ class PluginProcess {
     if (!bridge || this.state !== "ready") return;
     const timeout = this.config.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
     const now = Date.now();
+    const late = healthTickLate(
+      now - this.lastHealthAt,
+      this.config.healthIntervalMs ?? HEALTH_INTERVAL_MS,
+    );
+    this.lastHealthAt = now;
+    if (late) {
+      // Start the wait over instead of restarting every plugin on wake.
+      this.lastPong = now;
+      this.lastCpu = null;
+      this.overCpuSince = 0;
+    }
     if (now - this.lastPong > timeout) {
       // Most plugins going quiet together means core or the channel to
       // them was busy, not that they all hung: killing them all would only
       // pile restarts onto whatever is slow. A long stall still restarts.
       const { stale, ready } = this.fleet(timeout);
-      if (waitOutFleetStall(stale, ready, now - this.lastPong, timeout)) {
-        noteFleetStall(stale, ready);
+      if (!waitOutFleetStall(stale, ready, now - this.lastPong, timeout)) {
+        this.log("warn", "stopped answering, restarting it");
+        this.kill();
         return;
       }
-      this.log("warn", "stopped answering, restarting it");
-      this.kill();
-      return;
+      noteFleetStall(stale, ready);
+      // Ask again while waiting: a plugin that was only waiting on core
+      // answers once core is free, and is not restarted.
     }
     try {
       const pong = (await withTimeout(
@@ -612,14 +661,19 @@ class PluginProcess {
   }
 
   /** What keeps a plugin that may stop up right now, or null when idle. */
-  busyReason(): string | null {
+  busyReason(idleMs = this.config.idleMs): string | null {
     if (this.alwaysOn || this.state !== "ready") return null;
     const since = Date.now() - this.lastActivity;
-    if (since < this.config.idleMs) {
+    if (since < idleMs) {
       return `used ${Math.round(since / 1000)}s ago (${this.lastUse})`;
     }
     if (this.bridge && this.bridge.endpoint.pendingCount > 0) return "calls";
-    if (this.tokens.countFor(this.id, "socket") > 0) return "client sockets";
+    if (
+      (this.bridge && this.bridge.openClientSocketCount() > 0) ||
+      this.tokens.countFor(this.id, "socket") > 0
+    ) {
+      return "client sockets";
+    }
     // Its own sockets and listeners, a one-off job still waiting, or a call
     // from core still running.
     if (this.openSockets > 0) return "own sockets";
@@ -629,14 +683,45 @@ class PluginProcess {
   }
 
   private checkIdle(): void {
-    if (this.alwaysOn || this.state !== "ready") return;
-    if (this.busyReason() !== null) return;
-    this.log("info", "idle, stopping it until it is needed");
+    if (!this.canStop()) return;
+    void this.stopUntilNeeded("idle");
+  }
+
+  /** Running, may stop, and nothing has used it for `idleMs`. */
+  canStop(idleMs = this.config.idleMs): boolean {
+    return (
+      !this.alwaysOn &&
+      this.state === "ready" &&
+      this.busyReason(idleMs) === null
+    );
+  }
+
+  /**
+   * canStop with a fresh socket count: the last health check may be from
+   * before the plugin opened a connection.
+   */
+  async canStopNow(idleMs: number): Promise<boolean> {
+    if (!this.canStop(idleMs) || !this.bridge) return false;
+    try {
+      const pong = (await withTimeout(
+        this.bridge.endpoint.call("ping", []),
+        MAKE_ROOM_PING_MS,
+        "ping timed out",
+      )) as { sockets?: number };
+      this.openSockets = Number(pong?.sockets) || 0;
+    } catch {
+      return false;
+    }
+    return this.canStop(idleMs);
+  }
+
+  stopUntilNeeded(why: string): Promise<void> {
+    this.log("info", `${why}, stopping it until it is needed`);
     if (this.managed) {
       this.savedAwake = false;
       writeAwakeState(this.id, { managed: true, awake: false });
     }
-    void this.stop();
+    return this.stop();
   }
 
   private kill(): void {
@@ -663,6 +748,7 @@ class PluginProcess {
     // New requests go through the wake path, which waits for this stop.
     unregisterPluginHttp(this.id);
     if (this.durable) this.durable.holding = true;
+    if (this.exitDone) await this.exitDone;
     const bridge = this.bridge;
     const child = this.child;
     try {
@@ -710,17 +796,35 @@ class PluginProcess {
     signal: string | null,
     reason?: string,
   ): Promise<void> {
-    if (this.stopping) return;
-    if (this.state === "stopped" || this.state === "failed") return;
+    if (this.exitDone) return this.exitDone;
+    if (this.stopping || (this.state !== "starting" && this.state !== "ready"))
+      return;
     const why = reason ?? `exited (${code ?? signal ?? "unknown"})`;
+    // A child exit can also reject its in-flight activation call.
+    this.state = "waiting";
+    this.exitDone = this.finishExit(why).finally(() => {
+      this.exitDone = null;
+    });
+    return this.exitDone;
+  }
+
+  private async finishExit(why: string): Promise<void> {
     this.log("warn", why);
     await this.cleanup("exited");
+    if (this.stopping) return;
     const now = Date.now();
     this.crashes = [
       ...this.crashes.filter((at) => now - at < CRASH_WINDOW_MS),
       now,
     ];
-    if (this.crashes.length >= CRASH_LIMIT) {
+    // A brief successful activation between exits is still a restart loop.
+    if (this.crashes.length === 1) this.backoffMs = 0;
+    // A layout can be active for any signed-in user. Keep its normal restart
+    // backoff without persisting a failure that takes its UI away.
+    const layout =
+      this.spec.manifest.contributes?.layouts?.length ||
+      this.spec.manifest.capabilities.includes("ui:layout");
+    if (this.crashes.length >= CRASH_LIMIT && !layout) {
       this.state = "failed";
       this.spec.onFailed(
         `The plugin process stopped ${this.crashes.length} times in 10 minutes: ${why}`,
@@ -811,7 +915,34 @@ export class SandboxSupervisor {
   constructor(
     private readonly config: SandboxConfig = readSandboxConfig(),
     private readonly dialect: () => SqlDialect = () => "sqlite",
+    private readonly headroomMb: () => number | null = containerHeadroomMb,
   ) {}
+
+  private roomQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * In a container near its memory limit, stops plugins nobody is using,
+   * longest unused first, so a start does not make the kernel kill one that
+   * is in use. One start at a time, so two do not free the same memory twice.
+   */
+  private makeRoom(): Promise<void> {
+    this.roomQueue = this.roomQueue.then(() => this.freeMemory());
+    return this.roomQueue;
+  }
+
+  private async freeMemory(): Promise<void> {
+    const fits = () => (this.headroomMb() ?? Infinity) >= START_HEADROOM_MB;
+    if (fits()) return;
+    const quietMs = this.config.makeRoomQuietMs ?? MAKE_ROOM_QUIET_MS;
+    const quiet = [...this.processes.values()]
+      .filter((proc) => proc.canStop(quietMs))
+      .sort((a, b) => a.lastActivity - b.lastActivity);
+    for (const proc of quiet) {
+      if (!(await proc.canStopNow(quietMs))) continue;
+      await proc.stopUntilNeeded("memory is nearly full");
+      if (fits()) return;
+    }
+  }
 
   private staleCount(timeout: number): { stale: number; ready: number } {
     const now = Date.now();
@@ -833,6 +964,7 @@ export class SandboxSupervisor {
       this.config,
       this.dialect(),
       (timeout) => this.staleCount(timeout),
+      () => this.makeRoom(),
     );
     this.processes.set(spec.manifest.id, proc);
     this.startSweep();

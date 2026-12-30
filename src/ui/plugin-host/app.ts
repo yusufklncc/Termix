@@ -1,5 +1,6 @@
 import { useEffect, type ComponentType } from "react";
 import { openDiagnostics } from "@/diagnostics/open-diagnostics";
+import { startPluginDownload } from "./frames/download-link";
 import { onDeepLink, startDeepLinks } from "@/lib/deep-links";
 import { dataReporter } from "@/components/data-view/data-reporter";
 import type { DataShape } from "@/components/data-view/data-value";
@@ -30,6 +31,7 @@ import {
 import {
   registerHostAction,
   registerHostBadge,
+  registerHostIcon,
   hostDotReporter,
   registerHostEditorToolbarItem,
   registerHostStatusIndicator,
@@ -91,6 +93,7 @@ import {
   withPluginContext,
   withPluginScope,
   withIconBoundary,
+  withRequiredIcon,
   guardCallback,
 } from "./scope";
 import { registerLayout as registerLayoutComponent } from "@/look/layout-registry";
@@ -240,7 +243,7 @@ export function createPluginApp(
       return track(
         registerRailItem({
           id: item.id,
-          icon: withIconBoundary(
+          icon: withRequiredIcon(
             pluginId,
             item.icon as unknown as LucideIcon,
           ) as unknown as LucideIcon,
@@ -348,6 +351,7 @@ export function createPluginApp(
             : undefined,
           persistent: options.persistent,
           singleton: options.singleton,
+          reuseByHost: options.reuseByHost,
           session: options.session,
           hostless: options.hostless,
           restore: options.restore as never,
@@ -356,6 +360,7 @@ export function createPluginApp(
             ? scoped(options.standalone)
             : undefined,
           standaloneViews: options.standaloneViews,
+          appViews: options.appViews,
           panelFrame: options.panelFrame,
           inLayouts: options.inLayouts,
           commandTarget: options.commandTarget,
@@ -391,7 +396,7 @@ export function createPluginApp(
           ...action,
           titleKey: key(action.titleKey),
           pluginId,
-          icon: withIconBoundary(pluginId, action.icon as never) as never,
+          icon: withRequiredIcon(pluginId, action.icon as never) as never,
           when: hostCallback(action.when) as never,
           run: hostCallback(action.run) as never,
           // Called while the host list renders, so a throw must not escape.
@@ -426,6 +431,7 @@ export function createPluginApp(
         registerHostProtocol({
           ...protocol,
           pluginId,
+          icon: withRequiredIcon(pluginId, protocol.icon as never) as never,
           titleKey: key(protocol.titleKey),
           descriptionKey: protocol.descriptionKey
             ? key(protocol.descriptionKey)
@@ -466,6 +472,18 @@ export function createPluginApp(
             : undefined,
           value: hostValue(indicator.useValue, ["dot", "badge", "text"]),
           order: indicator.order,
+        }),
+      );
+    },
+
+    registerHostIcon(item) {
+      return track(
+        registerHostIcon({
+          id: item.id,
+          pluginId,
+          when: hostCallback(item.when) as never,
+          value: hostValue(item.useValue, ["icon"]),
+          order: item.order,
         }),
       );
     },
@@ -839,6 +857,9 @@ export function createPluginApp(
     confirm: (options) => shell.confirm!(options),
 
     stepUp: () => requestStepUp(),
+
+    downloadFromApi: (path, options) =>
+      startPluginDownload(pluginId, path, options?.fileName),
 
     openDiagnostics: (options) =>
       openDiagnostics({

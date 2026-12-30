@@ -25,6 +25,8 @@ import {
   unloadPlugin,
 } from "../../plugins/index.js";
 import { getPluginsDir } from "../../plugins/paths.js";
+import { isDeviceOffPlugin } from "./device-plugins.js";
+import { readArtifactManifest } from "../../plugins/artifact-manifest.js";
 import {
   isLocallyTrustedPluginKey,
   setSyncedRegistryKeys,
@@ -65,11 +67,14 @@ async function isEnabledLocally(pluginId: string): Promise<boolean> {
 }
 
 /**
- * Signed by a key this desktop trusts on its own. A key the server sent
- * would let the server's admin sign anything, so it does not count.
+ * Signed through a root this app ships, or by a key this desktop trusts on
+ * its own. A key the server sent would let the server's admin sign anything,
+ * so it does not count.
  */
 function vouchedHere(local: LoadedPlugin): boolean {
-  return !!local.signedBy && isLocallyTrustedPluginKey(local.signedBy);
+  if (!local.signedBy) return false;
+  // The loader only sets signedRoot after checking the chain itself.
+  return !!local.signedRoot || isLocallyTrustedPluginKey(local.signedBy);
 }
 
 const PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -85,6 +90,10 @@ async function download(link: SyncLink, plugin: RemotePlugin): Promise<string> {
     throw new Error(`Could not download ${plugin.id} (${response.status})`);
   }
   const buffer = Buffer.from(await response.arrayBuffer());
+  // Checked before the swap, since installing writes under the package's id.
+  if (readArtifactManifest(buffer).id !== plugin.id) {
+    throw new Error(`The server sent another plugin as ${plugin.id}`);
+  }
   const dir = getPluginsDir();
   await fs.promises.mkdir(dir, { recursive: true });
   const file = path.join(dir, `${plugin.id}.tmxplug.download`);
@@ -127,6 +136,10 @@ async function replaceWithDownload(
   if (previous) await unloadPlugin(pluginId);
   try {
     const installed = await installPluginArtifact(file);
+    if (installed.id !== pluginId) {
+      await unloadPlugin(installed.id);
+      throw new Error(`The server sent ${installed.id} as ${pluginId}`);
+    }
     // Approval belongs to the reviewed version, regardless of remote metadata.
     if (wasEnabled && installed.source === "user" && !vouchedHere(installed)) {
       await setPluginEnabled(pluginId, false);
@@ -244,24 +257,27 @@ async function mirrorOne(link: SyncLink, plugin: RemotePlugin): Promise<void> {
 
   if (plugin.source === "bundled") {
     const newer = !local || semver.gt(plugin.version, local.manifest.version);
-    if (newer && plugin.artifact && local?.state !== "activating") {
+    if (newer && local?.state !== "activating") {
       // A signed update of a bundled plugin. The loader checks the signature
       // and that the version really is newer.
       const wasEnabled = await isEnabledLocally(plugin.id);
       try {
-        const downloaded = await download(link, plugin);
-        local = await replaceWithDownload(
-          plugin.id,
-          downloaded,
-          local,
-          wasEnabled,
-        );
+        if (plugin.artifact) {
+          const downloaded = await download(link, plugin);
+          local = await replaceWithDownload(
+            plugin.id,
+            downloaded,
+            local,
+            wasEnabled,
+          );
+        } else {
+          const { loadOfficialMirror } =
+            await import("../../plugins/manage.js");
+          local = await loadOfficialMirror(plugin.id, plugin.version);
+        }
       } catch (error) {
         await alertOlderDesktop(plugin);
         throw error;
-      }
-      if (wasEnabled && local.source === "bundled") {
-        await setPluginEnabled(plugin.id, true);
       }
     } else if (newer) {
       await alertOlderDesktop(plugin);
@@ -281,7 +297,8 @@ async function mirrorOne(link: SyncLink, plugin: RemotePlugin): Promise<void> {
       local.source !== "user" ||
       local.manifest.version !== plugin.version;
     if (outdated && (!local || local.source === "user" || olderShipped)) {
-      const wasEnabled = local ? await isEnabledLocally(plugin.id) : false;
+      // A row can say enabled while its code is not loaded.
+      const wasEnabled = await isEnabledLocally(plugin.id);
       const downloaded = await download(link, plugin);
       local = await replaceWithDownload(
         plugin.id,
@@ -293,10 +310,17 @@ async function mirrorOne(link: SyncLink, plugin: RemotePlugin): Promise<void> {
         await setPluginEnabled(plugin.id, false);
       }
     }
-    await matchGrants(plugin);
   }
 
   if (!local) return;
+  await matchGrants(plugin);
+  // Turned off on this desktop only: kept up to date, never turned on.
+  if (await isDeviceOffPlugin(plugin.id)) {
+    if (await isEnabledLocally(plugin.id)) {
+      await setPluginEnabled(plugin.id, false);
+    }
+    return;
+  }
   // Remote metadata cannot confer bundled trust on a locally loaded user plugin.
   if (local.source === "user" && !vouchedHere(local)) {
     const enabledHere = await isEnabledLocally(plugin.id);

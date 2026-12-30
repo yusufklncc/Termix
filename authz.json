@@ -151,6 +151,12 @@
     "GET /health": {
       "access": "public"
     },
+    "GET /health/live": {
+      "access": "public"
+    },
+    "GET /health/ready": {
+      "access": "public"
+    },
     "GET /host-sidebar/preferences": {
       "access": "user"
     },
@@ -491,6 +497,12 @@
         "pluginId": "=ssh-terminal"
       }
     },
+    "GET /plugin-api/core/plugins/public": {
+      "access": "public"
+    },
+    "GET /plugin-api/core/plugins/public-manifest": {
+      "access": "public"
+    },
     "WS /plugin-ws/core/ssh-relay": {
       "access": "user",
       "resource": {
@@ -557,6 +569,21 @@
         "key-ops-run": "refuse"
       }
     },
+    "POST /plugins/:id/download-tickets": {
+      "access": "user",
+      "params": {
+        "id": "=snippets"
+      },
+      "body": {
+        "path": "/export"
+      },
+      "allowed": "any",
+      "note": "A one use download link for the caller's own session; API keys are refused since frames belong to a signed in page.",
+      "expect": {
+        "key-ops-read": "refuse",
+        "key-ops-run": "refuse"
+      }
+    },
     "GET /plugins/:id/image": {
       "access": "user",
       "params": {
@@ -592,6 +619,15 @@
       },
       "allowed": "any",
       "note": "Each person writes only their own copy; API keys are refused since frames belong to a signed in page.",
+      "expect": {
+        "key-ops-read": "refuse",
+        "key-ops-run": "refuse"
+      }
+    },
+    "DELETE /plugins/frame-registrations": {
+      "access": "user",
+      "allowed": "any",
+      "note": "Each person clears only their own copy, from the layout repair view; API keys are refused since frames belong to a signed in page.",
       "expect": {
         "key-ops-read": "refuse",
         "key-ops-run": "refuse"
@@ -1087,6 +1123,9 @@
       "access": "admin"
     },
     "POST /users/api-keys": {
+      "access": "admin"
+    },
+    "POST /users/api-keys/mine": {
       "access": "admin"
     },
     "DELETE /users/api-keys/:keyId": {

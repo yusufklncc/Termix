@@ -43,9 +43,19 @@ afterEach(() => {
 });
 
 describe("LookSettings", () => {
-  it("lists every layout and saves the user's pick", () => {
+  it("links to instructions for installing layouts and themes", () => {
     render(<LookSettings isAdmin={false} />);
-    const select = screen.getAllByRole("combobox")[0];
+    expect(
+      screen
+        .getByRole("link", { name: "looks.installHelp" })
+        .getAttribute("href"),
+    ).toBe("https://docs.termix.site/guide/looks#get-more");
+  });
+
+  it("lists every layout and saves the user's pick", () => {
+    const { container } = render(<LookSettings isAdmin={false} />);
+    // The native copy of each dropdown is hidden from screen readers.
+    const select = container.querySelectorAll("select")[0];
     expect(screen.getAllByText("Fancy").length).toBeGreaterThan(0);
     fireEvent.change(select, { target: { value: "fancy" } });
     expect(look.chooseLayout).toHaveBeenCalledWith("fancy");
@@ -55,9 +65,10 @@ describe("LookSettings", () => {
   });
 
   it("lets an admin set the default layout and theme", () => {
-    render(<LookSettings isAdmin />);
+    const { container } = render(<LookSettings isAdmin />);
     expect(screen.getByText("looks.defaultsLabel")).toBeTruthy();
-    const [, layoutDefault, themeDefault] = screen.getAllByRole("combobox");
+    const [, layoutDefault, themeDefault] =
+      container.querySelectorAll("select");
     fireEvent.change(layoutDefault, { target: { value: "fancy" } });
     expect(look.chooseDefaultLook).toHaveBeenCalledWith({ layout: "fancy" });
     fireEvent.change(themeDefault, { target: { value: "light" } });

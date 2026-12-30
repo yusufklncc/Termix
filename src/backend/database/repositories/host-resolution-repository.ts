@@ -18,6 +18,7 @@ export interface HostUpdateStateRecord {
   authType: string;
   parentHostId: number | null;
   folder: string | null;
+  socks5ProxyChain: string | null;
 }
 export interface HostListAccessEntry {
   hostId: number;
@@ -71,6 +72,9 @@ export interface HostStatusTargetRow {
    * the handful that need it would be paid for by all of them.
    */
   useSocks5: boolean | null;
+  syncId: string | null;
+  connectionOrigin: string | null;
+  localOnly: boolean;
 }
 
 export class HostResolutionRepository {
@@ -151,6 +155,7 @@ export class HostResolutionRepository {
         authType: hosts.authType,
         parentHostId: hosts.parentHostId,
         folder: hosts.folder,
+        socks5ProxyChain: hosts.socks5ProxyChain,
       })
       .from(hosts)
       .where(eq(hosts.id, hostId))
@@ -238,6 +243,27 @@ export class HostResolutionRepository {
     ];
   }
 
+  /** What decides whether a host is reached through the linked server. */
+  async findHostOrigin(hostId: number): Promise<{
+    userId: string;
+    syncId: string | null;
+    connectionOrigin: string | null;
+    localOnly: boolean;
+  } | null> {
+    const rows = await this.context.drizzle
+      .select({
+        userId: hosts.userId,
+        syncId: hosts.syncId,
+        connectionOrigin: hosts.connectionOrigin,
+        localOnly: hosts.localOnly,
+      })
+      .from(hosts)
+      .where(eq(hosts.id, hostId))
+      .limit(1);
+    const row = rows[0];
+    return row ? { ...row, localOnly: Boolean(row.localOnly) } : null;
+  }
+
   async findHostOwnerId(hostId: number): Promise<string | null> {
     const rows = await this.context.drizzle
       .select({ ownerId: hosts.userId })
@@ -298,6 +324,9 @@ export class HostResolutionRepository {
         statusCheckEnabled: hosts.statusCheckEnabled,
         statusCheckInterval: hosts.statusCheckInterval,
         useSocks5: hosts.useSocks5,
+        syncId: hosts.syncId,
+        connectionOrigin: hosts.connectionOrigin,
+        localOnly: hosts.localOnly,
       })
       .from(hosts)
       .where(conditions.length > 0 ? and(...conditions) : undefined);

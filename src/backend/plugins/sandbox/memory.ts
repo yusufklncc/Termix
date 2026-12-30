@@ -46,6 +46,66 @@ export function readMemoryLimit(
   return system;
 }
 
+const CGROUP_V2_USAGE = [
+  "/sys/fs/cgroup/memory.current",
+  "/sys/fs/cgroup/memory.stat",
+  "inactive_file",
+] as const;
+const CGROUP_V1_USAGE = [
+  "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+  "/sys/fs/cgroup/memory/memory.stat",
+  "total_inactive_file",
+] as const;
+
+/**
+ * An estimate of the container's working set: what its cgroup is charged,
+ * less the inactive page cache the kernel can reclaim (as `kubectl top` and
+ * `docker stats` show it), or null when it can't be read. Summing each
+ * process's RSS counts the node binary and libraries they share once per
+ * plugin.
+ *
+ * With a limit, cgroup v1 counts too. Without one only v2 does: its root
+ * cgroup has no memory.current, so the file is there only inside a container's
+ * own cgroup, while v1's root memory.usage_in_bytes is the whole machine.
+ */
+function readContainerUsage(limited: boolean): number | null {
+  const read = (file: string) => fs.readFileSync(file, "utf8");
+  for (const [usageFile, statFile, inactiveKey] of limited
+    ? [CGROUP_V2_USAGE, CGROUP_V1_USAGE]
+    : [CGROUP_V2_USAGE]) {
+    let usage: number;
+    try {
+      usage = Number(read(usageFile).trim());
+    } catch {
+      continue;
+    }
+    if (!Number.isFinite(usage) || usage <= 0) return null;
+    let inactive = 0;
+    try {
+      const line = read(statFile)
+        .split("\n")
+        .find((l) => l.startsWith(`${inactiveKey} `));
+      inactive = Number(line?.split(" ")[1]);
+    } catch {
+      // no stat file: count the cache too
+    }
+    // The two files are read apart: a cache sample as large as usage is
+    // stale, and a malformed one says nothing, so keep the raw figure.
+    return Number.isFinite(inactive) && inactive >= 0 && inactive < usage
+      ? usage - inactive
+      : usage;
+  }
+  return null;
+}
+
+/** Megabytes left under the container's own limit, or null without one. */
+export function containerHeadroomMb(): number | null {
+  const limit = readMemoryLimit();
+  if (limit.source !== "container") return null;
+  const used = readContainerUsage(true);
+  return used === null ? null : limit.mb - used / MB;
+}
+
 export interface PluginMemoryReport {
   core: { rssMb: number };
   plugins: Array<{
@@ -56,8 +116,10 @@ export interface PluginMemoryReport {
     busy: string | null;
     rssMb: number | null;
   }>;
-  /** Termix plus every running plugin process. */
+  /** Termix plus every running plugin process; in a container, its cgroup's use. */
   totalMb: number;
+  /** Where totalMb comes from: the container's cgroup, or summed process RSS. */
+  totalSource: "cgroup" | "rss";
   pluginsMb: number;
   running: number;
   limitMb: number;
@@ -70,6 +132,7 @@ export function buildMemoryReport(
   statuses: SandboxStatus[],
   coreRssBytes: number,
   limit: MemoryLimit,
+  containerUsedBytes: number | null = null,
 ): PluginMemoryReport {
   const plugins = statuses
     .map((status) => ({
@@ -82,11 +145,15 @@ export function buildMemoryReport(
     .sort((a, b) => (b.rssMb ?? 0) - (a.rssMb ?? 0));
   const pluginsMb = plugins.reduce((sum, p) => sum + (p.rssMb ?? 0), 0);
   const coreMb = Math.round(coreRssBytes / MB);
-  const totalMb = coreMb + pluginsMb;
+  const totalMb =
+    containerUsedBytes !== null
+      ? Math.round(containerUsedBytes / MB)
+      : coreMb + pluginsMb;
   return {
     core: { rssMb: coreMb },
     plugins,
     totalMb,
+    totalSource: containerUsedBytes !== null ? "cgroup" : "rss",
     pluginsMb,
     running: plugins.filter((p) => p.state === "ready").length,
     limitMb: limit.mb,
@@ -97,10 +164,12 @@ export function buildMemoryReport(
 
 export async function currentMemoryReport(): Promise<PluginMemoryReport> {
   const { getSandboxSupervisor } = await import("./supervisor.js");
+  const limit = readMemoryLimit();
   return buildMemoryReport(
     getSandboxSupervisor().status(),
     process.memoryUsage().rss,
-    readMemoryLimit(),
+    limit,
+    readContainerUsage(limit.source === "container"),
   );
 }
 

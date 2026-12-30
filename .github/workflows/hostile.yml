@@ -77,7 +77,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".nvmrc"
           cache: "npm"
@@ -142,7 +142,7 @@ jobs:
             # The compose file's setup, with the optional firewall on.
             docker run "${common[@]}" -v hostile-data:/app/data \
               --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-              --cap-add SETUID --cap-add SETGID --cap-add NET_ADMIN \
+              --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add NET_ADMIN \
               termix-hostile
           else
             docker run --rm -v hostile-data:/app/data --user root --entrypoint chown \

@@ -22,18 +22,34 @@ const embedded = process.env.ELECTRON_EMBEDDED === "true";
 // The desktop app kills the backend after 5 s, Docker after 10 s.
 const SHUTDOWN_TOTAL_MS = embedded ? 4000 : 8500;
 // Kept back from plugins so the database still gets saved.
+const SHUTDOWN_HTTP_DRAIN_MS = embedded ? 750 : 1500;
 const SHUTDOWN_DATABASE_RESERVE_MS = 1500;
 
 let databaseOpen = false;
+let httpServerLoaded = false;
 let persistOnShutdown = false;
 
 const gracefulShutdown = createShutdown(
   () => [
     {
+      name: "http",
+      maxMs: SHUTDOWN_HTTP_DRAIN_MS,
+      run: async () => {
+        if (!httpServerLoaded) return;
+        const { drainHttpServer } = await import("./database/database.js");
+        await drainHttpServer(SHUTDOWN_HTTP_DRAIN_MS);
+      },
+    },
+    {
       // Plugin workers and processes stop before the database goes away, so
       // a plugin mid-write cannot outlive it.
       name: "plugins",
-      maxMs: SHUTDOWN_TOTAL_MS - SHUTDOWN_DATABASE_RESERVE_MS,
+      maxMs: Math.max(
+        500,
+        SHUTDOWN_TOTAL_MS -
+          SHUTDOWN_HTTP_DRAIN_MS -
+          SHUTDOWN_DATABASE_RESERVE_MS,
+      ),
       run: async () => {
         const { shutdownPlugins } = await import("./plugins/index.js");
         await shutdownPlugins();
@@ -174,11 +190,10 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
     }
 
     // The desktop app's fuses stop Node reading NODE_EXTRA_CA_CERTS itself.
-    if (process.env.NODE_EXTRA_CA_CERTS) {
-      const { cachedExtraCaCertificates, trustExtraCertificates } =
-        await import("./utils/extra-ca.js");
-      const certs = cachedExtraCaCertificates();
-      if (certs.length === 0 || !trustExtraCertificates(certs)) {
+    const { cachedExtraCaCertificates, trustExtraCertificates } =
+      await import("./utils/extra-ca.js");
+    if (!trustExtraCertificates(cachedExtraCaCertificates())) {
+      if (process.env.NODE_EXTRA_CA_CERTS) {
         systemLogger.warn(
           "NODE_EXTRA_CA_CERTS is set but no certificates could be added from it",
           { operation: "extra_ca_certs" },
@@ -301,6 +316,7 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
     }
 
     const { serverReady } = await import("./database/database.js");
+    httpServerLoaded = true;
     await serverReady;
 
     // Before any role is edited: a role may hold a plugin permission whose
@@ -325,6 +341,25 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
         operation: "log_level_init",
       });
     }
+
+    // The desktop app opens its window on this, then keeps its loading screen
+    // up until plugins-listed below. Plugins start in the background, and the
+    // shell shows a plugin that is still starting as loading.
+    // Log output can be filtered by the configured level or split across chunks.
+    if (
+      process.env.ELECTRON_EMBEDDED === "true" &&
+      process.env.TERMIX_DEV_RELOAD !== "true"
+    ) {
+      sendToParent({ type: "backend-ready" });
+    }
+    // Before this the plugin list has none of the plugins on disk, and the
+    // shell would draw its layout as missing.
+    let pluginsListed = false;
+    const announcePluginsListed = () => {
+      if (pluginsListed || process.env.ELECTRON_EMBEDDED !== "true") return;
+      pluginsListed = true;
+      sendToParent({ type: "plugins-listed" });
+    };
 
     // Last, so a plugin's activate() sees a fully wired server. A plugin that
     // fails to load must not stop the backend, so this never rejects.
@@ -351,7 +386,10 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
         await import("./operations/maintenance.js");
       await startOperationsMaintenance();
       const { initializePlugins } = await import("./plugins/index.js");
-      const loaded = await initializePlugins({ freshInstall });
+      const loaded = await initializePlugins({
+        freshInstall,
+        onListed: announcePluginsListed,
+      });
       if (loaded.length > 0) {
         systemLogger.info(`Loaded ${loaded.length} plugin(s)`, {
           operation: "plugin_init",
@@ -380,6 +418,8 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
         error: getErrorMessage(error),
       });
     }
+    // No plugins, or the runtime failed before it listed them.
+    announcePluginsListed();
 
     // Sync itself starts with the plugin that provides it.
     if (process.env.ELECTRON_EMBEDDED === "true") {
@@ -402,11 +442,9 @@ async function provisionLocalDesktopUserIfNeeded(): Promise<void> {
       duration: Date.now() - initStartTime,
     });
 
-    // Log output can be filtered by the configured level or split across chunks.
-    if (
-      process.env.ELECTRON_EMBEDDED === "true" ||
-      process.env.TERMIX_DEV_RELOAD === "true"
-    ) {
+    // dev.mjs starts reloading plugins once it hears this, so here it waits
+    // for them.
+    if (process.env.TERMIX_DEV_RELOAD === "true") {
       sendToParent({ type: "backend-ready" });
     }
 

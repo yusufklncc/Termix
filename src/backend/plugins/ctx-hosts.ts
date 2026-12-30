@@ -26,7 +26,8 @@ import { PLUGIN_HOST_INPUT_KEYS } from "@termix-ssh/plugin-sdk/backend";
 import type { PluginManifest } from "@termix-ssh/plugin-sdk/manifest";
 import { assertCapability, capabilityRefused } from "./permissions.js";
 import { hostSessionStatus } from "../hosts/host-session-status.js";
-import { getActor } from "./actor.js";
+import { getActor, getActorTrail } from "./actor.js";
+import { keyGrantAllowsHost } from "../operations/key-scopes.js";
 import { hostStatus, provideHostStatus } from "./host-status-provider.js";
 import { provideActivity, recentActivity } from "./activity-provider.js";
 import { loadProbeTargets } from "./ctx-probe.js";
@@ -252,6 +253,16 @@ export function toHostWrite(input: PluginHostUpdateInput): {
       : input.tags,
   );
   set("folder", input.folder);
+  if (input.parentHostId !== undefined) {
+    const parent = input.parentHostId;
+    if (
+      parent !== null &&
+      (typeof parent !== "number" || !Number.isInteger(parent) || parent <= 0)
+    ) {
+      throw new PluginHostInputError("parentHostId must be a host id or null");
+    }
+    row.parentHostId = parent;
+  }
   set("pin", input.pin);
   set("notes", input.notes);
   set(
@@ -460,6 +471,26 @@ function hoursFromNow(durationHours: number | undefined): string | null {
     : null;
 }
 
+/**
+ * Checks a write's parent host the way the host routes do: a host the acting
+ * user owns, not the host itself and not one of its children. A parent takes
+ * the host out of its folder. A folder alone leaves the parent as it is, so
+ * plugins that only place hosts in folders keep a nesting the user chose.
+ */
+async function placeUnderParent(
+  userId: string,
+  hostId: number | null,
+  row: Record<string, unknown>,
+): Promise<void> {
+  const parent = row.parentHostId;
+  if (typeof parent !== "number") return;
+  const { validateParentHostId } =
+    await import("../database/routes/host-parent-validation.js");
+  const error = await validateParentHostId(userId, hostId, parent);
+  if (error) throw new PluginHostInputError(error);
+  row.folder = null;
+}
+
 function actingUser(): string {
   const actor = getActor();
   if (!actor) {
@@ -591,11 +622,18 @@ export function createPluginHosts({ manifest, bag, audit }: Deps): PluginHosts {
       for (const host of sharedRows) {
         if (!byId.has(host.id)) byId.set(host.id, toSummary(host));
       }
-      return [...byId.values()];
+      // A key held to some hosts sees only those.
+      const grant = getActorTrail().apiKeyGrant;
+      return [...byId.values()].filter((host) =>
+        keyGrantAllowsHost(grant, host.id),
+      );
     },
 
     get: async (hostId) => {
       await requireRead();
+      if (!keyGrantAllowsHost(getActorTrail().apiKeyGrant, hostId)) {
+        return null;
+      }
       const userId = actingUser();
       const { PermissionManager } =
         await import("../utils/permission-manager.js");
@@ -624,6 +662,9 @@ export function createPluginHosts({ manifest, bag, audit }: Deps): PluginHosts {
       level: PluginHostShareLevel,
     ): Promise<PluginHostAccess> => {
       await requireRead();
+      if (!keyGrantAllowsHost(getActorTrail().apiKeyGrant, hostId)) {
+        return { hasAccess: false, isOwner: false, isShared: false };
+      }
       const userId = actingUser();
       const { PermissionManager } =
         await import("../utils/permission-manager.js");
@@ -655,6 +696,15 @@ export function createPluginHosts({ manifest, bag, audit }: Deps): PluginHosts {
       }
       const userId = actingUser();
       const { row, settings, protocolAuth, pluginEnable } = toHostWrite(host);
+      try {
+        await placeUnderParent(userId, null, row);
+      } catch (error) {
+        await audit("hosts_create", host?.name ?? host?.ip ?? "host", {
+          success: false,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
       const writes = await checkSettings(
         await foldPluginEnable(settings, pluginEnable),
       );
@@ -703,6 +753,15 @@ export function createPluginHosts({ manifest, bag, audit }: Deps): PluginHosts {
       }
       const userId = actingUser();
       const { row, settings, protocolAuth, pluginEnable } = toHostWrite(patch);
+      try {
+        await placeUnderParent(userId, hostId, row);
+      } catch (error) {
+        await audit("hosts_update", `host ${hostId}`, {
+          success: false,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
       const writes = await checkSettings(
         await foldPluginEnable(settings, pluginEnable),
       );

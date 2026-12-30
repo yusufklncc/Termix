@@ -5,6 +5,10 @@
  * sends it with the user's login. Nothing else is reachable.
  */
 
+import type { WebSocketConnectionTarget } from "@/lib/connection-origin";
+import { isElectron } from "@/lib/electron";
+import { websocketAuthProtocols } from "@/lib/ws-auth";
+
 export interface CoreResponse {
   status: number;
   headers: Record<string, string>;
@@ -289,4 +293,152 @@ export function createFrameXhr(
     }
   }
   return FrameXhr as unknown as typeof XMLHttpRequest;
+}
+
+export const FRAME_TOKEN_QUERY_PARAM = "_frameToken";
+
+export interface FrameIframeAuthOptions {
+  pluginId: string;
+  baseUrl: string;
+  token: () => Promise<string | null>;
+  /** Synchronous fast path when a non-expiring token is already cached. */
+  peekToken?: () => string | null;
+}
+
+function appendFrameToken(url: string, token: string, hash: string): string {
+  const parsed = new URL(url);
+  parsed.searchParams.set(FRAME_TOKEN_QUERY_PARAM, token);
+  parsed.hash = hash;
+  return parsed.toString();
+}
+
+function extractHash(input: string, baseUrl: string): string {
+  try {
+    return new URL(input, baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`).hash;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Sandboxed plugin frames have an opaque origin and cannot send cookies or
+ * Authorization headers on nested iframe navigations. Intercepts iframe `src`
+ * writes targeting the plugin's own `/plugin-api/<id>/` routes and attaches
+ * the plugin-scoped frame token as `_frameToken`.
+ */
+export function installFrameIframeAuth(
+  options: FrameIframeAuthOptions,
+): () => void {
+  if (typeof HTMLIFrameElement === "undefined") return () => {};
+
+  const proto = HTMLIFrameElement.prototype;
+  const srcDesc = Object.getOwnPropertyDescriptor(proto, "src");
+  const origSetAttribute = proto.setAttribute;
+  const writeSeq = new WeakMap<HTMLIFrameElement, number>();
+
+  const applySrc = (
+    el: HTMLIFrameElement,
+    raw: string,
+    write: (value: string) => void,
+  ): void => {
+    const seq = (writeSeq.get(el) ?? 0) + 1;
+    writeSeq.set(el, seq);
+
+    const trimmed = raw.trim();
+    if (!trimmed || /^(about|data|blob|javascript):/i.test(trimmed)) {
+      write(raw);
+      return;
+    }
+
+    const route = resolveRoute(trimmed, options.pluginId, options.baseUrl);
+    if (route.kind !== "own-api") {
+      write(raw);
+      return;
+    }
+
+    const parsed = new URL(route.url);
+    if (parsed.searchParams.has(FRAME_TOKEN_QUERY_PARAM)) {
+      write(raw);
+      return;
+    }
+
+    const hash = extractHash(trimmed, options.baseUrl);
+    const cached = options.peekToken?.() ?? null;
+    if (cached) {
+      write(appendFrameToken(route.url, cached, hash));
+      return;
+    }
+
+    void options.token().then(
+      (fresh) => {
+        if (writeSeq.get(el) !== seq) return;
+        write(fresh ? appendFrameToken(route.url, fresh, hash) : route.url);
+      },
+      () => {
+        if (writeSeq.get(el) !== seq) return;
+        write(route.url);
+      },
+    );
+  };
+
+  if (srcDesc?.set) {
+    Object.defineProperty(proto, "src", {
+      configurable: true,
+      enumerable: srcDesc.enumerable,
+      get: srcDesc.get,
+      set(this: HTMLIFrameElement, value: string) {
+        applySrc(this, String(value), (next) => srcDesc.set!.call(this, next));
+      },
+    });
+  }
+
+  proto.setAttribute = function (
+    this: HTMLIFrameElement,
+    name: string,
+    value: string,
+  ) {
+    if (name.toLowerCase() === "src") {
+      applySrc(this, String(value), (next) =>
+        origSetAttribute.call(this, name, next),
+      );
+      return;
+    }
+    origSetAttribute.call(this, name, value);
+  };
+
+  return () => {
+    if (srcDesc) Object.defineProperty(proto, "src", srcDesc);
+    proto.setAttribute = origSetAttribute;
+  };
+}
+
+export interface FrameWsOptions {
+  pluginId: string;
+  /** Server root as the frame reaches it, like https://host/base. */
+  baseUrl: string;
+  /** Null on a guest page: the socket then goes without one. */
+  token: () => Promise<string | null>;
+  /** The same socket on the linked server, which only the shell knows. */
+  remote: (path: string) => Promise<WebSocketConnectionTarget | null>;
+}
+
+/**
+ * The frame's WebSocket URLs: the plugin's own sockets on the server the frame
+ * came from, or, on the desktop app for a host whose connection origin is
+ * "remote", the same socket on the linked server.
+ */
+export function createFrameWsUrl(options: FrameWsOptions) {
+  const root = options.baseUrl.replace(/^http/, "ws").replace(/\/+$/, "");
+  return async (
+    path: string,
+    socket?: { origin?: unknown },
+  ): Promise<WebSocketConnectionTarget | null> => {
+    if (socket?.origin === "remote" && isElectron()) {
+      return options.remote(path);
+    }
+    return {
+      url: `${root}/plugin-ws/${options.pluginId}${path.startsWith("/") ? path : `/${path}`}`,
+      protocols: websocketAuthProtocols(await options.token()),
+    };
+  };
 }

@@ -116,6 +116,24 @@ async function repos() {
   return import("../database/repositories/factory.js");
 }
 
+/**
+ * What a plugin's frame registered is saved per user and replayed at boot. It
+ * describes the copy that ran, so it goes when the plugin stops or another
+ * copy loads; the frame saves it again the next time it starts.
+ */
+async function forgetFrameRegistrations(pluginIds: string[]): Promise<void> {
+  try {
+    const { createCurrentFrameRegistrationRepository } = await repos();
+    const repository = createCurrentFrameRegistrationRepository();
+    for (const id of new Set(pluginIds)) await repository.deleteByPluginId(id);
+  } catch (error) {
+    pluginLogger.warn("Could not clear saved frame registrations", {
+      operation: "plugin_frame_registrations_clear",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function readUninstalled(): Promise<Set<string>> {
   const { createCurrentSettingsRepository } = await repos();
   const raw = await createCurrentSettingsRepository().get(UNINSTALLED_KEY);
@@ -619,6 +637,7 @@ async function swapIn(
       plugin = await loader.loadBundled(pluginId);
     }
     await registerLoadedPlugins([plugin]);
+    await forgetFrameRegistrations([pluginId]);
     return plugin;
   } catch (error) {
     await removeArtifactFiles(pluginId);
@@ -689,11 +708,48 @@ async function startAndRecord(pluginId: string): Promise<string> {
       await recordState(pluginId, "blocked", plugin.lastError);
       return "blocked";
     }
+    await retryBlockedDependents(pluginId);
     return "active";
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await recordState(pluginId, "failed", message);
     return "failed";
+  }
+}
+
+/**
+ * Starts plugins that stayed blocked because this one was not running, like
+ * a layout whose dependency a linked desktop only copies from its server
+ * after boot. Without this they wait for the next restart.
+ */
+export async function retryBlockedDependents(
+  pluginId: string,
+  seen: Set<string> = new Set([pluginId]),
+): Promise<void> {
+  const { loader } = getPluginRuntime();
+  const waiting = loader
+    .list()
+    .filter(
+      (plugin) =>
+        plugin.state === "blocked" &&
+        !seen.has(plugin.id) &&
+        pluginId in (plugin.manifest.dependencies ?? {}),
+    );
+  if (waiting.length === 0) return;
+  const { createCurrentPluginRepository } = await repos();
+  const wanted = new Set(
+    (await createCurrentPluginRepository().listAll())
+      .filter((record) => ["enabled", "blocked"].includes(record.state))
+      .map((record) => record.id),
+  );
+  for (const plugin of waiting) {
+    if (!wanted.has(plugin.id)) continue;
+    const ready = Object.keys(plugin.manifest.dependencies ?? {}).every(
+      (id) => loader.get(id)?.state === "active",
+    );
+    if (!ready) continue;
+    seen.add(plugin.id);
+    await startAndRecord(plugin.id);
   }
 }
 
@@ -885,6 +941,7 @@ export async function setPluginStateUnlocked(
   }
   await recordState(pluginId, "disabled", null);
   await deactivatePlugin(pluginId);
+  await forgetFrameRegistrations([...plan.disable, pluginId]);
   return { ...plan, state: "stopped" };
 }
 
@@ -1005,6 +1062,16 @@ async function requireRelease(
     release: found.release,
     latest: latestOnChannel(found.plugin, channel),
   };
+}
+
+/** Called inside the mirror's install lock for an unpacked server bundle. */
+export async function loadOfficialMirror(
+  pluginId: string,
+  version: string,
+): Promise<LoadedPlugin> {
+  if (!semver.valid(version)) throw new Error("Invalid bundled version");
+  const { source, release } = await requireRelease(pluginId, version, "stable");
+  return swapIn(pluginId, { source, release });
 }
 
 /** What a registry install is recorded as. */
@@ -1400,9 +1467,22 @@ export function updateAllPlugins(options: {
       failed: [],
     };
     const listing = await listRegistry({ force: true });
+    const { loader } = getPluginRuntime();
+    // An official plugin still on an API 1 build can't run at all, so it
+    // gets its update even with auto-update off.
+    const stuckOnApi1 = (id: string, tier: string) => {
+      const live = loader.get(id);
+      return tier === "official" && !!live && isLegacyPlugin(live);
+    };
     for (const entry of listing.plugins) {
       if (!entry.updateAvailable || entry.pinnedVersion) continue;
-      if (options.onlyAutoUpdate && !entry.autoUpdate) continue;
+      if (
+        options.onlyAutoUpdate &&
+        !entry.autoUpdate &&
+        !stuckOnApi1(entry.id, entry.tier)
+      ) {
+        continue;
+      }
       if (entry.addedCapabilities.length > 0) {
         result.needsReview.push({
           id: entry.id,
@@ -1484,6 +1564,7 @@ export async function uninstallPluginUnlocked(
   });
   await repository.delete(pluginId);
   await applyPin(pluginId, null);
+  await forgetFrameRegistrations([pluginId]);
 
   // Ignored even when the files are gone: a recreated container brings
   // the image's copy back, and it must not load in place of a reinstall.
@@ -2075,6 +2156,7 @@ export function restoreBundledPlugin(
       pinnedVersion: result.version,
     });
     await applyPin(pluginId, result.version);
+    await forgetFrameRegistrations([pluginId]);
     pluginLogger.info(`Restored the bundled copy of ${pluginId}`, {
       operation: "plugin_restore_bundled",
     });

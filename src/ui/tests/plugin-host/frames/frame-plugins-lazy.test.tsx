@@ -34,6 +34,7 @@ import { resetFrameConnections } from "@/plugin-host/frames/frame-connection";
 import {
   readCachedPlugin,
   resetRegistrationCache,
+  writeCachedPlugin,
 } from "@/plugin-host/frames/registration-cache";
 import { acquireFramedPlugin } from "@/plugin-host/frames/frame-demand";
 import { getFrameValue } from "@/plugin-host/frames/frame-values";
@@ -156,6 +157,7 @@ afterEach(() => {
   resetFrameConnections();
   document.getElementById("termix-plugin-frames")?.remove();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /** First run: starts the frame, answers when, and leaves a cache entry. */
@@ -171,6 +173,26 @@ async function firstRun(calls: string[] = [], live: string[] = []) {
 }
 
 describe("lazy background frames", () => {
+  it("starts a desktop frame instead of replaying pre-fix registrations", async () => {
+    vi.stubGlobal("electronAPI", { isElectron: true });
+    writeCachedPlugin(await userKey(), summary.id, {
+      version: "v1",
+      live: [],
+      registrations: [],
+      answers: {},
+      values: {},
+    });
+
+    const started = startFramedPlugin(summary);
+    await bootFrame({});
+    const plugin = await started;
+    try {
+      expect(getPanel("gizmo")?.pluginId).toBe("gizmo");
+    } finally {
+      plugin.dispose();
+    }
+  });
+
   it("caches what the frame registered, its answers and values", async () => {
     await firstRun();
     // Another user's key finds nothing.
@@ -700,6 +722,54 @@ describe("lazy background frames", () => {
     expect(await clicked).toBe("done");
     plugin.dispose();
   }, 10_000);
+
+  it("allows openUrl when a stopped frame is woken by clicking a cached hostAction item", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    let livePort: FramePort | null = null;
+    const picker = () => ({
+      rid: "hostAction#7",
+      kind: "hostAction",
+      data: {
+        id: "gizmo.openUrl",
+        titleKey: "open",
+        kind: "open",
+        when: () => true,
+        items: () => [
+          {
+            id: "one",
+            label: "One",
+            run: async () => {
+              await livePort!.call("openUrl", ["https://example.com/cold"]);
+              return "opened";
+            },
+          },
+        ],
+      },
+    });
+    const started = startFramedPlugin(summary);
+    livePort = await bootFrame({ extra: [picker()] });
+    const plugin = await started;
+    try {
+      const action = listHostActions().find((e) => e.id === "gizmo.openUrl")!;
+      action.items!(host as never);
+      await sleep(50);
+      const items = action.items!(host as never)!;
+      await sleep(1_500 + COLD_LINGER_MS + 200);
+      expect(frames()).toHaveLength(0);
+
+      const clicked = items[0].run(host as never, {} as never);
+      await sleep(20);
+      livePort = await bootFrame({ extra: [picker()] });
+      await expect(clicked).resolves.toBe("opened");
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://example.com/cold",
+        "_blank",
+        "noopener,noreferrer",
+      );
+    } finally {
+      plugin.dispose();
+    }
+  }, 10_000);
 });
 
 describe("booting many plugins at once", () => {
@@ -785,6 +855,35 @@ describe("booting many plugins at once", () => {
     fail = false;
     const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now + 6_000);
+    action.when(host as never);
+    await sleep(50);
+    expect(action.when(host as never)).toBe(true);
+    plugin.dispose();
+  }, 10_000);
+
+  it("keeps asking after an answer failed twice in a row", async () => {
+    let failures = 2;
+    const started = startFramedPlugin(summary);
+    await bootFrame({
+      when: () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("frame still starting");
+        }
+        return true;
+      },
+    });
+    const plugin = await started;
+    const action = listHostActions().find((e) => e.id === "gizmo.open")!;
+    expect(action.when(host as never)).toBe(false);
+    await sleep(50);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 6_000);
+    action.when(host as never);
+    await sleep(50);
+    expect(failures).toBe(0);
+    expect(action.when(host as never)).toBe(false);
+    clock.mockReturnValue(now + 30_000);
     action.when(host as never);
     await sleep(50);
     expect(action.when(host as never)).toBe(true);

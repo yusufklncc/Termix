@@ -17,7 +17,7 @@ import {
 } from "react";
 import { usePluginStore } from "../plugin-store";
 import { setForeignAnchor } from "./foreign-anchors";
-import { FRAME_ALLOW } from "./frame-allow";
+import { FRAME_ALLOW, FRAME_ALLOW_FOCUS } from "./frame-allow";
 import { lastSize, rememberSize, sizeKey } from "./frame-sizes";
 import { useInSeamlessTile } from "@/components/tile-grid/context";
 import {
@@ -155,6 +155,7 @@ export function PluginFrameView({
   // Buttons and badges sit inside the owner's bar or row, so its color shows.
   const seeThrough =
     transparent || overlay || fit === "inline" || fit === "bar";
+  const [fieldLabels, setFieldLabels] = useState("");
   const [drawn, setDrawn] = useState(!overlay);
   const eventRef = useRef(onFrameEvent);
   eventRef.current = onFrameEvent;
@@ -281,6 +282,10 @@ ${src}`;
             coverRef.current = !!next;
             setCover(next);
           }
+          return;
+        }
+        if (name === "fieldLabels" && frameKey.startsWith("hostSection:")) {
+          if (typeof data === "string") setFieldLabels(data.slice(0, 32000));
           return;
         }
         if (name === "drawn") {
@@ -462,9 +467,12 @@ ${src}`;
       src={src}
       sandbox={SANDBOX}
       referrerPolicy="no-referrer"
-      allow={FRAME_ALLOW}
+      allow={fit === "fill" ? FRAME_ALLOW_FOCUS : FRAME_ALLOW}
       title={pluginId}
       data-plugin-frame={pluginId}
+      data-frame-tab={
+        fit === "fill" && frameKey.startsWith("tab:") ? "" : undefined
+      }
       className={className}
       // No inline border: the base styles already zero it, and an owner's
       // divider classes can then draw one.
@@ -532,6 +540,7 @@ ${src}`;
   // the page from jumping while the frame is lifted out of it.
   return (
     <>
+      {fieldLabels && <span hidden>{fieldLabels}</span>}
       {empty && fallback}
       {coverRect && size && fit === "content" && (
         <div aria-hidden style={{ height: `${size.height}px` }} />

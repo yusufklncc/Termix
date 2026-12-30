@@ -19,7 +19,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { allocateUid, isPluginId, validateSpawn } from "./policy.js";
-import { adoptDataDir, readAdopted, writeAdopted } from "./adopt.js";
+import {
+  adoptDataDir,
+  readAdopted,
+  repairPluginDataOwnership,
+  writeAdopted,
+} from "./adopt.js";
+import { signalProcess, type Owner } from "./signal.js";
+import { createOomTracker, exitCodeFor, stopMessage } from "./exit.js";
+import { readMemoryLimit } from "../memory.js";
+import { preferOomKill } from "../oom-score.js";
 
 const SANDBOX_MESSAGE = "tmx-sandbox";
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +103,19 @@ function firewall(uid: number, rule: "deny" | "allow-all"): void {
 }
 
 const children = new Map<string, ChildProcess>();
+const owners = new Map<ChildProcess, Owner>();
+
+function coreOwner(): Owner {
+  return { uid: coreUid, gid: coreGid };
+}
+
+function forceKill(child: ChildProcess | undefined): void {
+  if (child) signalProcess(child, "SIGKILL", owners.get(child) ?? coreOwner());
+}
+
+/** Plugin processes core asked to stop, so their SIGKILL isn't the kernel's. */
+const killedOnRequest = new WeakSet<ChildProcess>();
+const oom = createOomTracker();
 
 function reply(core: ChildProcess, message: Record<string, unknown>): void {
   if (!core.connected) return;
@@ -205,7 +227,11 @@ function startPlugin(
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   children.set(id, child);
-  child.once("spawn", () => reply(core, { op: "spawned", id, pid: child.pid }));
+  owners.set(child, { uid, gid });
+  child.once("spawn", () => {
+    preferOomKill(child.pid);
+    reply(core, { op: "spawned", id, pid: child.pid });
+  });
   // Every error, not just the first: a dead channel errors on each write.
   child.on("error", (error) =>
     reply(core, { op: "error", id, message: error.message }),
@@ -237,6 +263,10 @@ function startPlugin(
   }
   child.once("exit", (code, signal) => {
     children.delete(id);
+    owners.delete(child);
+    if (signal === "SIGKILL" && !killedOnRequest.has(child)) {
+      oom.pluginKilled();
+    }
     reply(core, { op: "exit", id, code, signal });
   });
 }
@@ -250,6 +280,23 @@ function main(): void {
     log("not root, so plugins share core's user");
   }
   setupFirewall();
+  if (process.getuid?.() === 0) {
+    const repaired = repairPluginDataOwnership(
+      dataRoot,
+      uidFile,
+      coreGid,
+      fs,
+      (pluginId, error) =>
+        log(
+          `could not restore ${pluginId}'s data ownership: ${(error as Error).message}`,
+        ),
+    );
+    if (repaired > 0) {
+      log(
+        `restored ownership for ${repaired} plugin data entr${repaired === 1 ? "y" : "ies"}`,
+      );
+    }
+  }
   // Core's files (the database, keys, settings) are its user's only.
   process.umask(0o077);
   const core = spawn(script, scriptArgs, {
@@ -279,18 +326,28 @@ function main(): void {
       case "msg":
         sendToPlugin(children.get(id), message.m);
         return;
-      case "kill":
-        children.get(id)?.kill("SIGKILL");
+      case "kill": {
+        const child = children.get(id);
+        if (child) killedOnRequest.add(child);
+        forceKill(child);
         return;
+      }
     }
   });
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
-    process.on(signal, () => core.kill(signal));
+    process.on(signal, () => signalProcess(core, signal, coreOwner()));
   }
   core.on("error", (error) => log(`core channel: ${error.message}`));
   core.once("exit", (code, signal) => {
-    for (const child of children.values()) child.kill("SIGKILL");
-    process.exit(code ?? (signal ? 128 + 15 : 1));
+    for (const child of children.values()) forceKill(child);
+    const limit = readMemoryLimit();
+    const message = stopMessage(
+      signal,
+      oom.coreRanOutOfMemory(),
+      limit.source === "container" ? limit.mb : null,
+    );
+    if (message) log(message);
+    process.exit(exitCodeFor(code, signal));
   });
 }
 

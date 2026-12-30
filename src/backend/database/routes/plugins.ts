@@ -28,6 +28,10 @@ import { isDefaultLookPlugin } from "../../plugins/bundled-index.js";
 import { mayRunInSafeMode } from "../../plugins/safe-mode.js";
 import { invalidatePluginPermissionCache } from "../../plugins/permissions.js";
 import { getPluginPublicHttpRoutes } from "../../plugins/http.js";
+import {
+  listGuestPlugins,
+  listPreLoginPlugins,
+} from "../../plugins/public-list.js";
 import { getPluginPublicWsRoutes } from "../../plugins/ws.js";
 import {
   isLinkedDesktop,
@@ -107,64 +111,7 @@ const requireManagePlugins = permissionManager.requirePermission(
  */
 router.get("/public", async (_req: Request, res: Response) => {
   try {
-    const records = await createCurrentPluginRepository().listAll();
-    const { loader } = getPluginRuntime();
-    type GuestManifest = {
-      contributes?: {
-        guest?: boolean;
-        guestViews?: string[];
-        tabs?: unknown[];
-        panels?: unknown[];
-        actionSlots?: unknown[];
-        uses?: unknown[];
-      };
-      dependencies?: Record<string, string>;
-      optionalDependencies?: Record<string, string>;
-    };
-    const guests = records.flatMap((record) => {
-      if (record.state !== "enabled") return [];
-      try {
-        const manifest = JSON.parse(record.manifestJson) as GuestManifest;
-        return manifest?.contributes?.guest === true
-          ? [{ record, manifest }]
-          : [];
-      } catch {
-        return [];
-      }
-    });
-    // Only guest plugins load on a guest page, so a dependency that is not
-    // one would block the plugin there for nothing.
-    const guestIds = new Set(guests.map(({ record }) => record.id));
-    const onlyGuests = (deps: Record<string, string> = {}) =>
-      Object.fromEntries(
-        Object.entries(deps).filter(([id]) => guestIds.has(id)),
-      );
-    const plugins = guests.map(({ record, manifest }) => {
-      const loaded = loader.get(record.id);
-      return {
-        id: record.id,
-        name: record.name,
-        // Not before login: it tells a scanner which known bugs apply.
-        version: "",
-        enabled: true,
-        state: loaded?.state ?? record.state,
-        // The tab, panel and slot ids a guest page may register, which the
-        // browser checks against the manifest. A guest view draws another
-        // plugin's part through a slot, like a shared terminal or desktop.
-        contributes: {
-          guest: true,
-          guestViews: manifest.contributes?.guestViews ?? [],
-          tabs: manifest.contributes?.tabs ?? [],
-          panels: manifest.contributes?.panels ?? [],
-          actionSlots: manifest.contributes?.actionSlots ?? [],
-          uses: manifest.contributes?.uses ?? [],
-        },
-        dependencies: onlyGuests(manifest.dependencies),
-        optionalDependencies: onlyGuests(manifest.optionalDependencies),
-        ...describePluginFrontend(loaded),
-      };
-    });
-    res.json(plugins);
+    res.json(await listGuestPlugins());
   } catch (error) {
     databaseLogger.error(
       "Failed to list guest plugins",
@@ -205,42 +152,6 @@ router.get("/public-manifest", async (_req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to list plugins" });
   }
 });
-
-/** Enabled plugins with login or second-factor UI, without admin data. */
-export async function listPreLoginPlugins(): Promise<
-  Array<Record<string, unknown>>
-> {
-  const records = await createCurrentPluginRepository().listAll();
-  const { loader } = getPluginRuntime();
-  return records.flatMap((record) => {
-    if (record.state !== "enabled") return [];
-    const loaded = loader.get(record.id);
-    if (loaded?.state !== "active") return [];
-    let manifest: PluginManifest;
-    try {
-      manifest = JSON.parse(record.manifestJson) as PluginManifest;
-    } catch {
-      return [];
-    }
-    const auth = manifest?.contributes?.auth;
-    const loginMethods = auth?.loginMethods ?? [];
-    const secondFactors = auth?.secondFactors ?? [];
-    if (loginMethods.length === 0 && secondFactors.length === 0) return [];
-    return [
-      {
-        id: record.id,
-        name: record.name,
-        version: "",
-        enabled: true,
-        state: loaded.state,
-        contributes: { auth: { loginMethods, secondFactors } },
-        dependencies: manifest.dependencies ?? {},
-        optionalDependencies: manifest.optionalDependencies ?? {},
-        ...describePluginFrontend(loaded),
-      },
-    ];
-  });
-}
 
 /**
  * @openapi
@@ -343,6 +254,98 @@ router.post(
         pluginId,
       });
       res.status(500).json({ error: "Could not issue a token" });
+    }
+  },
+);
+
+/**
+ * @openapi
+ * /plugins/{id}/download-tickets:
+ *   post:
+ *     summary: Get a one use link for a big download from a plugin's frame
+ *     description: >
+ *       The shell asks for one when a plugin frame wants to save a file from
+ *       one of the plugin's own GET routes. The answer is a ticket for that
+ *       exact path and query. Adding it as the _download query parameter to
+ *       /plugin-api/{id}{path} lets the browser download the file directly,
+ *       once, within a minute. Login sessions only.
+ *     tags:
+ *       - Plugins
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [path]
+ *             properties:
+ *               path:
+ *                 type: string
+ *                 description: Path under the plugin's routes, with its query.
+ *     responses:
+ *       200:
+ *         description: The ticket and the path it is for.
+ *       400:
+ *         description: Not a plain path under the plugin's routes.
+ *       401:
+ *         description: Not signed in with a session.
+ *       404:
+ *         description: No such running plugin.
+ *       429:
+ *         description: Too many open tickets for this session.
+ */
+router.post(
+  "/:id/download-tickets",
+  authenticateJWT,
+  async (req: Request, res: Response) => {
+    const authReq = req as AuthenticatedRequest & { apiKeyId?: string };
+    const pluginId = String(req.params.id);
+    if (!authReq.sessionId || authReq.apiKeyId) {
+      res.status(401).json({ error: "A login session is required" });
+      return;
+    }
+    const plugin = getPluginRuntime().loader.get(pluginId);
+    if (!plugin || plugin.state !== "active") {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
+    const { downloadTarget, issueDownloadTicket } =
+      await import("../../plugins/download-tickets.js");
+    const target = downloadTarget((req.body as { path?: unknown })?.path);
+    if (!target) {
+      res.status(400).json({ error: "Invalid path" });
+      return;
+    }
+    try {
+      const { token } = await authManager.issuePluginFrameToken(
+        authReq.userId as string,
+        authReq.sessionId,
+        pluginId,
+      );
+      const ticket = issueDownloadTicket({
+        pluginId,
+        sessionId: authReq.sessionId,
+        target,
+        token,
+      });
+      if (!ticket) {
+        res.status(429).json({ error: "Too many downloads at once" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ticket, path: target });
+    } catch (error) {
+      databaseLogger.error("Failed to issue a download ticket", error, {
+        operation: "plugin_download_ticket",
+        pluginId,
+      });
+      res.status(500).json({ error: "Could not issue a ticket" });
     }
   },
 );
@@ -724,6 +727,11 @@ router.get("/", authenticateJWT, async (req: Request, res: Response) => {
       "admin.plugins.manage",
     );
     const linked = await isLinkedDesktop();
+    const deviceOff = linked
+      ? await (
+          await import("../../sync/client/device-plugins.js")
+        ).listDeviceOffPlugins()
+      : new Set<string>();
 
     // One query for every plugin rather than one per plugin.
     const grantsByPlugin = new Map<string, string[]>();
@@ -835,7 +843,13 @@ router.get("/", authenticateJWT, async (req: Request, res: Response) => {
           ...describePluginFrontend(loaded),
         };
 
-        if (!canManage) return summary;
+        if (!canManage) {
+          // The shell checks this declaration before opening the person's
+          // WebAuthn prompt. The ceremony endpoint still checks the session.
+          return capabilities.includes("auth:provide")
+            ? { ...summary, capabilities: ["auth:provide"] }
+            : summary;
+        }
 
         const legacyApi = isLegacyPluginApi(engine.api ?? "");
         return {
@@ -856,6 +870,7 @@ router.get("/", authenticateJWT, async (req: Request, res: Response) => {
           signedBy: loaded?.signedBy ?? null,
           provenance: readInstalledProvenance(loaded?.artifact),
           managedByServer: linked && (await isManagedByLinkedServer(record.id)),
+          offOnThisDevice: linked && deviceOff.has(record.id),
           capabilities,
           grantedCapabilities: grantsByPlugin.get(record.id) ?? [],
           lastError: loaded?.lastError ?? record.lastError ?? null,
@@ -1141,9 +1156,18 @@ router.get(
       const { pluginsBlockedOn } =
         await import("../../plugins/update-impact.js");
       const local = getLocalVersion();
-      const latest = local
-        ? await fetchLatestRelease(await getCoreChannel(local))
-        : null;
+      let latest = null;
+      if (local) {
+        // Offline or rate limited: no newer release is known, not an error.
+        try {
+          latest = await fetchLatestRelease(await getCoreChannel(local));
+        } catch (error) {
+          databaseLogger.warn("Could not look up the newest Termix release", {
+            operation: "plugin_update_check",
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
       if (
         !local ||
         !latest ||
@@ -1608,7 +1632,7 @@ router.delete(
  *       404:
  *         description: No such plugin.
  *       409:
- *         description: This desktop is linked to a server, which decides whether the plugin runs, or safe mode is on and the plugin is not a layout or theme.
+ *         description: This desktop is linked to a server, which decides whether the plugin runs (it may only turn a plugin off for itself, and back on), or safe mode is on and the plugin is not a layout or theme.
  */
 router.patch(
   "/:id/state",
@@ -1630,17 +1654,47 @@ router.patch(
         return;
       }
 
-      // A linked desktop runs what its server runs.
-      if (await isManagedByLinkedServer(pluginId)) {
-        res.status(409).json({
-          error: "Managed by the linked server",
-          code: "MANAGED_BY_SERVER",
-        });
-        return;
-      }
-
       const { planStateChange, setPluginState } =
         await import("../../plugins/manage.js");
+
+      // A linked desktop runs what its server runs, but may turn a plugin
+      // off for itself only. Sync then leaves it off here.
+      if (await isManagedByLinkedServer(pluginId)) {
+        const device = await import("../../sync/client/device-plugins.js");
+        const loaded = getPluginRuntime().loader.get(pluginId);
+        const offHere = await device.isDeviceOffPlugin(pluginId);
+        const allowed = enabled
+          ? offHere
+          : !!loaded && device.mayTurnOffOnDevice(loaded.manifest);
+        if (!allowed) {
+          res.status(409).json({
+            error: "Managed by the linked server",
+            code: "MANAGED_BY_SERVER",
+          });
+          return;
+        }
+        if (req.query.dryRun === "1" || req.query.dryRun === "true") {
+          res.json({
+            id: pluginId,
+            enabled,
+            ...(await planStateChange(pluginId, enabled)),
+          });
+          return;
+        }
+        const result = await setPluginState(pluginId, enabled);
+        await device.setDeviceOffPlugins(
+          enabled ? [pluginId] : [pluginId, ...result.disable],
+          !enabled,
+        );
+        await auditPluginAction(
+          req,
+          enabled ? "enable_plugin" : "disable_plugin",
+          pluginId,
+          { enable: result.enable, disable: result.disable, device: true },
+        );
+        res.json(result);
+        return;
+      }
 
       const isDryRun = req.query.dryRun === "1" || req.query.dryRun === "true";
       const declared = declaredCapabilities(record.manifestJson);

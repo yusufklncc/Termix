@@ -146,6 +146,7 @@
     "loading": "S'està carregant...",
     "host": "Amfitrió",
     "selectHost": "Selecciona un amfitrió...",
+    "selectOption": "Selecciona una opció",
     "noHostConfigured": "Cap amfitrió configurat",
     "optional": "Opcional",
     "connect": "Connecta",
@@ -250,7 +251,13 @@
     "available": "Hi ha disponible Termix {{version}}",
     "manualHint": "Descarrega-la des de la pàgina de llançaments i instal·la-la sobre aquesta.",
     "ready": "Termix {{version}} està llest per instal·lar-se",
-    "readyHint": "S'instal·larà la propera vegada que reiniciïs Termix."
+    "readyHint": "S'instal·larà la propera vegada que reiniciïs Termix.",
+    "downloading": "S'està baixant Termix {{version}}",
+    "downloadProgress": "Progrés de la baixada",
+    "downloadedOf": "{{done}} de {{total}}",
+    "speed": "{{speed}}/s",
+    "checkingDownload": "S'està comprovant la baixada",
+    "downloadFailed": "No s'ha pogut baixar l'actualització"
   },
   "safeMode": {
     "title": "Mode segur",
@@ -1057,7 +1064,10 @@
     "embeddedServerPortInUse": "El port {{port}} ja està en ús per un altre programa. Normalment és un contenidor Docker de Termix o un procés de Termix d'una sessió anterior. Tanca'l i reinicia Termix.",
     "embeddedServerPortInUseUnknownPort": "Un dels ports que necessita Termix ja està en ús per un altre programa. Tanca el que l'està utilitzant i reinicia Termix.",
     "embeddedServerOldDatabase": "Les dades locals són de Termix 2.8 o anterior i han de passar primer per la versió 2.9. Instal·la Termix 2.9.1, obre-la un cop perquè pugui moure les dades i, a continuació, actualitza a aquesta versió.",
-    "embeddedServerCrashed": "El servidor local s'ha aturat inesperadament. Reinicia Termix i consulta el registre d'escriptori si el problema persisteix.",
+    "embeddedServerCrashed": "El servidor local s'ha aturat inesperadament. Reinicia Termix. Si continua passant, les línies següents i la carpeta de registres mostren la causa.",
+    "embeddedServerNativeModule": "Una part de Termix no coincideix amb aquesta versió de l'aplicació. Això passa quan s'extreu una aplicació portable nova sobre una antiga. Reinstal·la Termix o extreu l'aplicació portable en una carpeta buida.",
+    "embeddedServerLastLines": "Últimes línies del servidor local",
+    "embeddedServerOpenLogFolder": "Obre la carpeta de registres",
     "resetCodeSent": "Codi de restabliment enviat als registres de Docker",
     "codeVerified": "Codi verificat correctament",
     "passwordResetSuccess": "Contrasenya restablerta correctament",
@@ -1147,6 +1157,7 @@
   },
   "looks": {
     "layoutHint": "Com s'organitza tota l'aplicació. Els temes i els dissenys provenen de connectors.",
+    "installHelp": "Com instal·lar disposicions i temes",
     "defaultsLabel": "Predeterminat per a tothom",
     "defaultsHint": "El que veuran les persones fins que triïn el seu propi disseny o tema.",
     "followDefault": "Utilitza el predeterminat",
@@ -1418,6 +1429,7 @@
         "onServer": "Al teu servidor"
       },
       "runsOnServerHint": "Aquest complement només s'executa al teu servidor, per la qual cosa es manté desactivat a l'aplicació d'escriptori. Funciona igual allà.",
+      "sortLabel": "Ordena per {{value}}",
       "sort": {
         "popular": "Més populars",
         "name": "Nom",
@@ -1556,6 +1568,9 @@
       "uninstall": "Desinstal·la",
       "enable": "Activa",
       "disable": "Desactiva",
+      "disableOnDevice": "Desactiva-ho aquí",
+      "deviceToggleHint": "El desactiva només en aquest escriptori. El teu servidor el manté activat.",
+      "offOnThisDevice": "Desactivat en aquest escriptori. El teu servidor encara l'executa.",
       "restart": "Reinicia",
       "update": "Actualitza",
       "updateAll": "Actualitza-ho tot",
@@ -1574,7 +1589,10 @@
         "notice_many": "{{count}} connectors es van fer per a una versió anterior de Termix i romandran desactivats fins que s'actualitzin: {{names}}.",
         "notice_other": "{{count}} connectors es van fer per a una versió anterior de Termix i romandran desactivats fins que s'actualitzin: {{names}}.",
         "why": "Es van fer per a l'API de connectors 1, que s'executava dins del servidor. Ara Termix executa cada connector en el seu propi procés, per la qual cosa cal una versió feta per a l'API de connectors 2. Actualitza els oficials aquí i demana a l'autor d'un connector de la comunitat que en faciliti una.",
-        "guide": "Com moure els connectors a l'API 2"
+        "guide": "Com moure els connectors a l'API 2",
+        "update_one": "Actualitza-ho ara",
+        "update_many": "Actualitza-ho tot ara",
+        "update_other": "Actualitza-ho tot ara ({{count}})"
       },
       "provenance": {
         "verified": "Compilació verificada",
@@ -1758,6 +1776,7 @@
       "showMore": "Mostrar {{count}} més ({{total}} restants)",
       "memory": {
         "summary": "Memòria: {{total}} de {{limit}} | connectors {{plugins}} | {{running}} en execució",
+        "summaryContainer": "Memòria: {{total}} de {{limit}} | RSS del complement {{plugins}}, memòria compartida comptada en cadascun | {{running}} en execució",
         "lowTitle": "Aquest servidor té poca memòria",
         "lowBody": "Termix i els seus connectors utilitzen {{total}} de {{limit}}. Afegeix més memòria al servidor o desactiva els connectors que no facis servir.",
         "idle": "Inactiu",
@@ -1942,7 +1961,8 @@
       "console": "Consola del navegador",
       "network": "Xarxa",
       "page": "Navegador i finestra",
-      "dom": "Disposició de la pàgina"
+      "dom": "Disposició de la pàgina",
+      "desktop": "Aplicació d'escriptori"
     },
     "partHints": {
       "server": "Versió, base de dades, SSL i quines configuracions estan establertes",
@@ -1955,7 +1975,8 @@
       "console": "Línies recents de la consola de la pàgina i dels connectors",
       "network": "Sol·licituds recents i el seu estat",
       "page": "Navegador, mida de la pantalla i noms de claus d'emmagatzematge",
-      "dom": "La disposició de la pàgina, sense text"
+      "dom": "La disposició de la pàgina, sense text",
+      "desktop": "Estat de l'actualització i el registre propi de l'aplicació"
     }
   }
 }

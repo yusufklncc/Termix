@@ -5,6 +5,7 @@
 
 import { listSecondFactors } from "./registry.js";
 import { SECOND_FACTOR_SETUP } from "./policy.js";
+import { routingPath } from "../utils/routing-path.js";
 
 const PLUGIN_ROUTE_PATH = /^\/plugin-(?:api|ws)\/([a-z][a-z0-9-]*)(\/|$)/;
 
@@ -31,6 +32,7 @@ const SETUP_SESSION_READS = [
   /^\/user-preferences\/look$/,
   /^\/plugins$/,
   /^\/plugins\/public(-manifest)?$/,
+  /^\/plugin-api\/core\/plugins\/public(-manifest)?$/,
   /^\/plugins\/[^/]+\/settings\/user$/,
 ];
 
@@ -42,7 +44,8 @@ function isSecondFactorPlugin(path: string): boolean {
 }
 
 /** Whether a session a plugin minted may call this path. */
-export function allowsPluginSession(path: string): boolean {
+export function allowsPluginSession(rawPath: string): boolean {
+  const path = routingPath(rawPath);
   if (PLUGIN_SESSION_BLOCKLIST.some((pattern) => pattern.test(path))) {
     return false;
   }
@@ -53,7 +56,8 @@ export function allowsPluginSession(path: string): boolean {
  * Whether a session restricted to second factor setup may call this path. A
  * socket upgrade has no method of its own and counts as a read.
  */
-export function allowsSetupSession(path: string, method = "GET"): boolean {
+export function allowsSetupSession(rawPath: string, method = "GET"): boolean {
+  const path = routingPath(rawPath);
   if (SETUP_SESSION_ALLOWLIST.some((pattern) => pattern.test(path))) {
     return true;
   }

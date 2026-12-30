@@ -1,6 +1,6 @@
 # Termix plugin guide
 
-SDK 2.11.0 | Plugin API 2.9.0
+SDK 2.13.1 | Plugin API 2.9.0
 
 This guide is for anyone, person or AI coding tool, building a Termix plugin. It ships inside
 `@termix-ssh/plugin-sdk`, so the copy in your `node_modules` always matches the SDK you have installed.
@@ -499,6 +499,9 @@ router.post("/notes", async (req, res) => {
   passes the Authorization header to the public routes, for a protocol that sends its own bearer token (SCIM);
   Termix API keys and session tokens are never passed.
 - `ctx.http.baseUrl(req)` is the public address, for callback URLs.
+- A request made with a Termix API key has `req.apiKeyId` and `req.apiKeyScopes` (null is full access); a
+  socket has `conn.apiKeyId`. For routes where a person must act, add `sessionOnly()` from
+  `@termix-ssh/plugin-sdk/backend` (answers 403 to API keys), or check `viaApiKey(req)`. Termix 26.12.0.
 - `ctx.ws.route("/live", (socket, conn) => ...)`. Long lived sockets should check
   `conn.isDataUnlocked()` per message. Core closes a socket (code 1008) within a few seconds of the login
   that opened it ending: sign out, revoke, password change, expiry or idle timeout. A public socket that came
@@ -516,6 +519,10 @@ router.post("/notes", async (req, res) => {
   `allowManualCreate: () => false` blocks adding hosts by hand. Your own `ctx.hosts` writes still go
   through. `ctx.hosts.setShares(hostId, grants)` replaces a host's whole grant list, and
   `ctx.credentials.list()` finds the acting user's credentials by name.
+- Nesting (Termix 26.12.1): `ctx.hosts.create` and `update` take `parentHostId`, a host the acting user owns. A
+  parent takes the host out of its folder, and `null` takes it out of its parent (send `folder` with it to place
+  it). A folder alone leaves the parent as it is. The host itself, one of its children or a host the user does
+  not own throws. Older cores refuse the key, so catch that and write the host again without it.
 - `ctx.credentials.setSshKeyCertificate(credentialId, certificate)` stores a CA-signed OpenSSH
   certificate (a `-cert.pub` line, or `null` to clear it) on one of the acting user's SSH key
   credentials. Core then offers key plus certificate on every connection through that credential, so a
@@ -534,6 +541,10 @@ router.post("/notes", async (req, res) => {
   26.11.3) ends every connection core holds to it, for all users and plugins, and resolves to the count.
   `provide({ check, probes: true })` also asks you before status checks (profile `"probe"`): hosts you deny
   drop out of `ctx.hosts.probeTargets`.
+- Status checks on a linked desktop (Termix 26.12.0): a target from `ctx.hosts.probeTargets` with `relayed: true`
+  may only be reachable through the linked server. Check it with `ctx.ssh.probe(id)`, which goes through the relay,
+  not with `ctx.network.tcpProbe`. A host object you build yourself for `ctx.ssh.connect` or `openTransport` gets
+  its connection origin from the saved host, so the relay still applies.
 - Secret references that need the person to unlock something first (Termix 26.11.3): register with
   `ctx.credentials.registerSecretResolver(scheme, resolve, { unlockTab })` and throw an error whose `code` is
   `"unlock-required"`. A connect by the person whose reference it is then gets `access-required` with your tab and
@@ -867,6 +878,7 @@ your plugin's error boundary and Suspense.
 | `registerHostStatusIndicator`                                                      | The status dot or stripe on a host row (a layout draws it)        |
 | `registerHostEditorToolbarItem`                                                    | A control in the host editor toolbar (a layout draws it)          |
 | `registerHostTreeChildren`                                                         | Containers or guests under a host in a host tree (a layout draws) |
+| `registerHostIcon`                                                                 | The icon left of a host's name (a layout draws it), Termix 26.12  |
 | `registerPaletteEntry`, `registerPaletteGroup`                                     | Command palette entries                                           |
 | `registerKeybindingAction`, `registerKeybindingDefault`                            | Bindable actions                                                  |
 | `registerSettingsComponent`                                                        | A component for a `custom` settings field                         |
@@ -880,6 +892,30 @@ your plugin's error boundary and Suspense.
 | `fetch(path)`, `wsUrl(path)`                                                       | Raw fetch for streams, socket URL and auth                        |
 | `docs`, `tabs`, `confirm`, `listHosts`, `getHost`, `t`, `hasPermission`, `desktop` | Helpers                                                           |
 | `onSettingsChanged`, `onDispose`                                                   | Hooks                                                             |
+
+For a host page that changes sections, register the tab with `reuseByHost: true` (Termix 26.12.1+). Opening it again for the same host passes the new tab data to the existing page.
+
+A link like `<termix>/?view=<name>&id=12` normally shows the tab's `standalone` component full screen. To
+open the app on your tab instead, list the name in `appViews` (Termix 26.12.1+). The app signs the person in
+when needed, opens the tab with `data.viewLink` set to `{ view, params }` (here `{ id: "12" }`) and drops the
+link from the address. Keep a `standalone` for the desktop app and for older Termix versions, which still
+show it.
+
+```tsx
+app.registerTab("items", ItemsTab, {
+  singleton: true,
+  hostless: true,
+  appViews: ["item"],
+  standalone: ItemPage,
+  standaloneViews: ["item"],
+});
+
+function ItemsTab({ tab }: TabProps) {
+  const link = tab.data?.viewLink as ViewLinkTabData | undefined;
+  const id = link?.view === "item" ? link.params.id : undefined;
+  // ...
+}
+```
 
 Badges, status indicators and toolbar items take `{ id, when(host), useValue(host), order? }`; lower
 `order` comes first. `useValue` returns a data value (see Data slots below) that the layout draws: a badge,
@@ -927,6 +963,12 @@ before, with the same look and theme.
   and activity. Saved passwords are not available to a frame.
 - `invokeAction` runs your own actions and the ids in your manifest `uses`. Opening links, downloads,
   the clipboard, toasts and confirms go through the shell. `localStorage` works and is kept per plugin.
+  `navigator.clipboard` has `writeText`, `readText` and `read`; `read` returns only pictures and plain text.
+- To save a file, click an `<a download>` link to a `blob:` URL, or for anything big call
+  `app.downloadFromApi("/download?path=...")` with one of your own GET routes: the browser downloads it
+  straight from the server, so the save dialog shows at once and the file never sits in memory. Send
+  `Content-Disposition` with the file name. It needs Termix 26.12.0, so check it exists and keep the blob
+  path as a fallback.
 - Every frame runs activate with its own copy of your module state, so a view can't read what another
   view keeps in a module variable. To reach the background frame, give it an action registered with
   `registerAction(id, handler, { private: true })` and call it from the view: functions in the arguments
@@ -1111,7 +1153,7 @@ or a per row slot, and when a host badge, status indicator or toolbar item gets 
 
 In tests, `renderSlot(slotId, props)` from `renderWithApp` draws data contributions too,
 `readDataValues(slotId, context, rowKey)` returns what your hooks gave per action id, and
-`renderHostItems("badge" | "status" | "toolbar", host)` draws your host values.
+`renderHostItems("badge" | "status" | "toolbar" | "icon", host)` draws your host values.
 
 ## Layouts and themes
 
@@ -1209,6 +1251,7 @@ A plugin that only holds themes needs no code. Leave out `src/`: `termix-plugin 
 
 Layouts with a host tree (like Host Layout) can list what runs inside a host, such as containers or guests,
 under it. Register a provider; its hook only runs while the tree shows that host expanded, so it may load data.
+
 Each item names the tab a click opens on the host, and `data` tells that tab what to show (Termix 26.11.3+):
 
 ```tsx
@@ -1235,6 +1278,33 @@ app.registerHostTreeChildren?.({
 
 A layout reads them with `<HostTreeChildren host={host}>{(groups) => ...}</HostTreeChildren>` from the `ui`
 entry. Items are plain data, so this works from a frame.
+
+### Host icons
+
+A plugin can give hosts the icon left of their name (Termix 26.12.0+). The hook returns an icon value or null;
+the first plugin by `order` with a value wins. It works from a frame:
+
+```tsx
+app.registerHostIcon?.({
+  id: "brand",
+  when: () => true,
+  useValue: (host) => {
+    const pick = useIconFor(host.id);
+    return pick
+      ? {
+          shape: "icon",
+          image: pick.dataUrl,
+          tooltip: pick.name,
+          corner: { tone: "good" },
+        }
+      : null;
+  },
+});
+```
+
+`icon` is a Lucide name, `image` a base64 `data:` URL (PNG, JPEG, GIF, WebP or SVG, up to 64 KB; links to
+other sites are dropped), `text` up to 3 letters. `color` and the `corner` mark are optional. A layout draws it
+with `<HostLeadingIcon host={host} size="compact" | "large" fallback={...} />` from the `ui` entry.
 
 ## Looking native
 

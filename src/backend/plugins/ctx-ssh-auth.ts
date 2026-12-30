@@ -32,6 +32,7 @@ import { redactHostSecrets } from "./ctx-hosts.js";
 import { issueUserToken } from "./ctx-users.js";
 import { hostStatus } from "./host-status-provider.js";
 import { probeHost } from "./ctx-probe.js";
+import { hostIdOf, recordExec } from "./exec-capture.js";
 import {
   getSshAuthProvider,
   listSshAuthProviders,
@@ -270,6 +271,32 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
     return { ...(host as unknown as SshConnectHost), userId };
   };
 
+  /**
+   * A host object the plugin built itself has no syncId or connection
+   * origin, so a relay through the linked server could not claim it and it
+   * would connect straight from here. Those fields come from the saved host.
+   */
+  const withOrigin = async (
+    target: number | SshConnectHost,
+    userId: string,
+  ): Promise<number | SshConnectHost> => {
+    if (typeof target === "number") return target;
+    if (target.syncId !== undefined && target.connectionOrigin !== undefined)
+      return target;
+    const id = target.id;
+    if (!Number.isSafeInteger(id) || id <= 0) return target;
+    const { resolveHostOrigin } = await import("../hosts/host-resolver.js");
+    const origin = await resolveHostOrigin(id, userId).catch(() => null);
+    if (!origin) return target;
+    return {
+      ...target,
+      syncId: origin.syncId,
+      connectionOrigin: origin.connectionOrigin,
+      localOnly: origin.localOnly,
+      userId: target.userId ?? origin.userId,
+    };
+  };
+
   /** A working login to a saved host core resolved marks it online. */
   const reportLogin = (host: number | PluginSshHost) => {
     const hostId = typeof host === "number" ? host : lookup(host)?.host.id;
@@ -304,16 +331,19 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
     }
     const { connectHost } = await import("../hosts/connect/connect-host.js");
     try {
-      const connection = await connectHost(toConnectHost(host, userId), {
-        userId,
-        purpose: purposeOf(options),
-        profile: profileOf(options),
-        origin: pluginId,
-        timeoutMs: options?.timeoutMs,
-        prompt: options?.prompt,
-        overrides: options?.overrides as Partial<MutableConnectConfig>,
-        sock: options?.sock as MutableConnectConfig["sock"],
-      });
+      const connection = await connectHost(
+        await withOrigin(toConnectHost(host, userId), userId),
+        {
+          userId,
+          purpose: purposeOf(options),
+          profile: profileOf(options),
+          origin: pluginId,
+          timeoutMs: options?.timeoutMs,
+          prompt: options?.prompt,
+          overrides: options?.overrides as Partial<MutableConnectConfig>,
+          sock: options?.sock as MutableConnectConfig["sock"],
+        },
+      );
       await audit("ssh_connect", describeHost(host), { success: true });
       reportLogin(host);
 
@@ -396,6 +426,7 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
         timeoutMs: undefined,
       });
       const details = `${describeHost(host)}: command run`;
+      const started = Date.now();
       try {
         const { runExec } = await import("./ctx-ssh-exec.js");
         const result = await runExec(
@@ -404,11 +435,29 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
           execOptions,
         );
         await audit("ssh_exec", details, { success: true });
+        recordExec({
+          plugin: pluginId,
+          hostId: hostIdOf(host),
+          command,
+          code: result.code,
+          stderr: result.stderr,
+          ms: Date.now() - started,
+          via: "exec",
+        });
         return result;
       } catch (error) {
         await audit("ssh_exec", details, {
           success: false,
           errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        recordExec({
+          plugin: pluginId,
+          hostId: hostIdOf(host),
+          command: String(command),
+          code: null,
+          stderr: error instanceof Error ? error.message : String(error),
+          ms: Date.now() - started,
+          via: "exec",
         });
         throw error;
       } finally {
@@ -422,7 +471,7 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
         await import("../hosts/connect/connect-host.js");
       const userId = userFor(host);
       const resolved = await resolveConnectHost(
-        toConnectHost(host, userId),
+        await withOrigin(toConnectHost(host, userId), userId),
         userId,
       );
       remember(resolved, resolved, userId);
@@ -596,7 +645,11 @@ export function createPluginSsh({ manifest, bag, audit }: Deps): PluginSsh {
 
     openTransport: async (host, config, transportOptions) => {
       await checkSsh(true);
-      const target = toConnectHost(host, userFor(host)) as SshConnectHost;
+      const userId = userFor(host);
+      const target = (await withOrigin(
+        toConnectHost(host, userId),
+        userId,
+      )) as SshConnectHost;
       const { openSshTransport } =
         await import("../hosts/connect/transport.js");
       let opened: Awaited<ReturnType<typeof openSshTransport>>;

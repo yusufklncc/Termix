@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import { PluginMemoryCell, PluginMemorySummary } from "@/plugins/PluginMemory";
 import { formatMb } from "@/plugins/plugin-memory";
 import type { PluginProcessReport } from "@/api/plugins-api";
+import en from "@/locales/en.json";
 
 const report = (low: boolean): PluginProcessReport => ({
   core: { rssMb: 250 },
@@ -17,6 +18,7 @@ const report = (low: boolean): PluginProcessReport => ({
     },
   ],
   totalMb: 359,
+  totalSource: "cgroup",
   pluginsMb: 109,
   running: 2,
   limitMb: 2048,
@@ -33,6 +35,33 @@ describe("plugin memory", () => {
     expect(screen.queryByText("plugins.manager.memory.lowTitle")).toBeNull();
     rerender(<PluginMemorySummary report={report(true)} />);
     expect(screen.getByText("plugins.manager.memory.lowTitle")).toBeTruthy();
+  });
+
+  it("labels plugin RSS as separate from a container's total", () => {
+    const { rerender } = render(<PluginMemorySummary report={report(false)} />);
+    expect(screen.getByTestId("plugin-memory").textContent).toBe(
+      "plugins.manager.memory.summaryContainer",
+    );
+    expect(en.plugins.manager.memory.summaryContainer).toContain(
+      "plugin RSS {{plugins}}",
+    );
+    // A container without a memory limit: the limit is the machine's, the
+    // total still the cgroup's.
+    rerender(
+      <PluginMemorySummary
+        report={{ ...report(false), limitSource: "system" }}
+      />,
+    );
+    expect(screen.getByTestId("plugin-memory").textContent).toBe(
+      "plugins.manager.memory.summaryContainer",
+    );
+    // Summed RSS, as on a host or when the cgroup can't be read.
+    rerender(
+      <PluginMemorySummary report={{ ...report(false), totalSource: "rss" }} />,
+    );
+    expect(screen.getByTestId("plugin-memory").textContent).toBe(
+      "plugins.manager.memory.summary",
+    );
   });
 
   it("shows MB for running plugins and idle for stopped ones", () => {

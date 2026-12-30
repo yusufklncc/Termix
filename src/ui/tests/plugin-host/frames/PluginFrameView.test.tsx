@@ -71,6 +71,21 @@ function MaySuspend() {
 }
 
 describe("PluginFrameView", () => {
+  it("makes host section field labels searchable in the editor", () => {
+    const { container } = render(
+      <PluginFrameView
+        pluginId="fixture"
+        frameKey="hostSection:display"
+        fit="content"
+        props={{}}
+      />,
+    );
+    act(() =>
+      frames.options!.onEvent("fieldLabels", "Enable Drive Redirection"),
+    );
+    expect(container.textContent).toContain("Enable Drive Redirection");
+  });
+
   it("keeps a ready frame's connection when Suspense hides and shows it again", async () => {
     const view = (hostId: number) => (
       <Suspense fallback={<p>loading</p>}>
@@ -147,6 +162,24 @@ describe("PluginFrameView", () => {
       "/plugin-assets/docker/_frame/",
     );
     expect(iframe.getAttribute("src")).toContain("v=7");
+  });
+
+  it("lets only a full pane view refocus without a click", () => {
+    const allowOf = (fit: "fill" | "inline" | "bar" | "content") =>
+      render(
+        <PluginFrameView
+          pluginId="docker"
+          frameKey={fit}
+          fit={fit}
+          props={{}}
+        />,
+      )
+        .container.querySelector("iframe")!
+        .getAttribute("allow") ?? "";
+    expect(allowOf("fill")).toContain("focus-without-user-activation");
+    for (const fit of ["inline", "bar", "content"] as const) {
+      expect(allowOf(fit)).not.toContain("focus-without-user-activation");
+    }
   });
 
   it("sends props once ready, again only when they change, with stable functions", () => {

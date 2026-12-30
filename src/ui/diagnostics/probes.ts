@@ -23,10 +23,21 @@ export interface ProbeResult {
   ms: number;
   /** HTML came back where JSON or a script was expected. */
   gotHtml: boolean;
+  /** For a frame page: the pages its policy lets embed it (frame-ancestors). */
+  frameAncestors?: string[];
   error?: string;
 }
 
 const TIMEOUT_MS = 8000;
+
+/** The sources of a policy's frame-ancestors, or undefined without one. */
+export function frameAncestorsOf(csp: string | null): string[] | undefined {
+  const directive = csp
+    ?.split(";")
+    .map((part) => part.trim().split(/\s+/))
+    .find(([name]) => name?.toLowerCase() === "frame-ancestors");
+  return directive?.slice(1);
+}
 const MAX_PLUGIN_PROBES = 60;
 
 async function probe(
@@ -34,6 +45,7 @@ async function probe(
   url: string,
   expect: ProbeResult["expect"],
   cookies: boolean,
+  credentials: RequestCredentials = cookies ? "include" : "omit",
 ): Promise<ProbeResult> {
   const started = performance.now();
   const controller = new AbortController();
@@ -46,7 +58,7 @@ async function probe(
   };
   try {
     const response = await fetch(url, {
-      credentials: cookies ? "include" : "omit",
+      credentials,
       redirect: "manual",
       cache: "no-store",
       signal: controller.signal,
@@ -65,6 +77,13 @@ async function probe(
       via: response.headers.get("via"),
       ms: Math.round(performance.now() - started),
       gotHtml,
+      ...(expect === "html"
+        ? {
+            frameAncestors: frameAncestorsOf(
+              response.headers.get("content-security-policy"),
+            ),
+          }
+        : {}),
     };
   } catch (error) {
     return {
@@ -100,7 +119,12 @@ export async function runProbes(
       "json",
       true,
     ),
-    probe("plugins list", getBackendUrl("/plugins/public"), "json", false),
+    probe(
+      "plugins list",
+      getBackendUrl("/plugin-api/core/plugins/public"),
+      "json",
+      false,
+    ),
   ];
   const records = [...getPluginStoreState().records.values()]
     .filter((record) => record.summary.enabled && record.summary.frontend)
@@ -119,7 +143,10 @@ export async function runProbes(
     const bundle = getBackendUrl(
       `/plugin-assets/${encodeURIComponent(summary.id)}/frontend.js${version}`,
     );
-    jobs.push(probe(`${summary.id} bundle`, bundle, "js", true));
+    // Loaded the way the page imports a module script: cookies only on the
+    // same origin. The desktop app's page is on another origin than its
+    // server, where asking for cookies made the probe fail on its own.
+    jobs.push(probe(`${summary.id} bundle`, bundle, "js", true, "same-origin"));
     if (summary.frontendIsolation !== "page") {
       jobs.push(
         probe(

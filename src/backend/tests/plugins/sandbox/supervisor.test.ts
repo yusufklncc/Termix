@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import {
   afterAll,
   beforeAll,
@@ -347,6 +348,79 @@ describe("plugin process fence", () => {
 });
 
 describe("supervisor", () => {
+  it("stops unused plugins, longest unused first, when a start has no memory left", async () => {
+    let running = 0;
+    const supervisor = new SandboxSupervisor(
+      config({ makeRoomQuietMs: 100 }),
+      () => "sqlite",
+      // Room for two plugins.
+      () => (running >= 2 ? 10 : 500),
+    );
+    const state = (id: string) =>
+      supervisor.status().find((s) => s.pluginId === id)?.state;
+    const count = () =>
+      (running = supervisor.status().filter((s) => s.state === "ready").length);
+    const body = "export async function activate() {}";
+    for (const id of ["room-a", "room-b", "room-c"]) {
+      await supervisor.register(spec(id, plugin(id, body)));
+    }
+    await supervisor.register(
+      spec("room-on", plugin("room-on", body), {
+        capabilities: ["notify:hub"],
+      }),
+    );
+    count();
+    await supervisor.wake("room-a");
+    count();
+    await new Promise((r) => setTimeout(r, 250));
+    await supervisor.wake("room-b");
+    expect(state("room-a")).toBe("stopped");
+    expect(state("room-b")).toBe("ready");
+    expect(state("room-on")).toBe("ready");
+
+    // Just used: it stays, even with no memory left.
+    count();
+    await supervisor.wake("room-c");
+    expect(state("room-b")).toBe("ready");
+    expect(state("room-c")).toBe("ready");
+    await supervisor.shutdown();
+  }, 30_000);
+
+  it("keeps a plugin with an open connection when memory is nearly full", async () => {
+    let full = false;
+    const supervisor = new SandboxSupervisor(
+      config({ makeRoomQuietMs: 50, healthIntervalMs: 60_000 }),
+      () => "sqlite",
+      () => (full ? 10 : 500),
+    );
+    const body = `
+      import net from "node:net";
+      export async function activate() {
+        const server = net.createServer();
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      }`;
+    await supervisor.register(
+      spec("room-net", plugin("room-net", body), {
+        capabilities: ["network:sockets"],
+      }),
+    );
+    await supervisor.register(
+      spec(
+        "room-next",
+        plugin("room-next", "export async function activate() {}"),
+      ),
+    );
+    await supervisor.wake("room-net");
+    await new Promise((r) => setTimeout(r, 200));
+    full = true;
+    await supervisor.wake("room-next");
+    expect(supervisor.status().map((s) => [s.pluginId, s.state])).toEqual([
+      ["room-net", "ready"],
+      ["room-next", "ready"],
+    ]);
+    await supervisor.shutdown();
+  }, 30_000);
+
   it("starts a routes only plugin on first use and stops it when idle", async () => {
     const supervisor = new SandboxSupervisor(config({ idleMs: 300 }));
     await supervisor.register(
@@ -631,6 +705,96 @@ export async function deactivate() {
     await supervisor.shutdown();
   }, 30_000);
 
+  it("keeps a plugin up while a raw-upgrade socket is open even after its socket token expires, and stops after it closes", async () => {
+    let upgradeHandler:
+      | ((
+          req: unknown,
+          socket: PassThrough,
+          head: Buffer,
+          userId: string,
+        ) => void)
+      | null = null;
+    const supervisor = new SandboxSupervisor(
+      config({ idleMs: 250, healthTimeoutMs: 5_000 }),
+    );
+    await supervisor.register(
+      spec(
+        "display",
+        plugin(
+          "display",
+          `export function activate(ctx) {
+            ctx.ws.upgrade("/display", (_req, socket) => {
+              socket.resume();
+            });
+          }`,
+        ),
+        {
+          ctx: {
+            ws: {
+              route: () => {},
+              upgrade: (
+                _path: string,
+                handler: NonNullable<typeof upgradeHandler>,
+              ) => {
+                upgradeHandler = handler;
+              },
+            },
+          },
+        },
+      ),
+    );
+    expect(await supervisor.wake("display")).toBe(true);
+    await until(() => upgradeHandler !== null);
+
+    const clientSocket = new PassThrough();
+    upgradeHandler!(
+      { method: "GET", url: "/display", headers: {}, httpVersion: "1.1" },
+      clientSocket,
+      Buffer.alloc(0),
+      "alice",
+    );
+
+    // Wait past idleMs: open raw-upgrade socket keeps the plugin busy.
+    await new Promise((r) => setTimeout(r, 400));
+    await until(
+      () =>
+        supervisor.status()[0].state === "ready" &&
+        supervisor.status()[0].busy === "client sockets",
+      2_000,
+    );
+
+    // Simulate > SOCKET_TOKEN_MS elapsed with no traffic (socket token expired/swept).
+    const proc = (
+      supervisor as unknown as {
+        processes: Map<
+          string,
+          {
+            tokens: {
+              revokePlugin: (id: string) => void;
+              countFor: (id: string, kind: string) => number;
+            };
+          }
+        >;
+      }
+    ).processes.get("display")!;
+    proc.tokens.revokePlugin("display");
+    expect(proc.tokens.countFor("display", "socket")).toBe(0);
+
+    // Still busy across multiple idle health checks while the socket stays open.
+    await new Promise((r) => setTimeout(r, 400));
+    await until(
+      () =>
+        supervisor.status()[0].state === "ready" &&
+        supervisor.status()[0].busy === "client sockets",
+      2_000,
+    );
+
+    // Closing the raw-upgrade socket lets the plugin stop when idle.
+    clientSocket.destroy();
+    await until(() => supervisor.status()[0].state === "stopped", 5_000);
+    await supervisor.shutdown();
+  }, 30_000);
+
   it("restarts a crashed plugin with backoff, then marks it failed", async () => {
     let starts = 0;
     let failed: string | null = null;
@@ -663,6 +827,103 @@ export async function deactivate() {
     await supervisor.shutdown();
   }, 30_000);
 
+  it("ends the process of every activation that fails", async () => {
+    // Each failed activation used to leave its process running (#2141).
+    const real = getSpawner();
+    const children: { exited: boolean }[] = [];
+    setSpawner({
+      mode: real.mode,
+      spawn: async (request) => {
+        const child = await real.spawn(request);
+        const entry = { exited: false };
+        children.push(entry);
+        child.onExit(() => {
+          entry.exited = true;
+        });
+        return child;
+      },
+    });
+    let failed: string | null = null;
+    const supervisor = new SandboxSupervisor(config());
+    try {
+      await expect(
+        supervisor.register(
+          spec(
+            "broken",
+            plugin(
+              "broken",
+              `export async function activate() {
+                throw new Error("Cannot find module 'missing-dependency'");
+              }`,
+            ),
+            {
+              sandbox: { alwaysOn: true },
+              onFailed: (message) => {
+                failed = message;
+              },
+            },
+          ),
+        ),
+      ).rejects.toThrow(/did not start/);
+      await until(() => failed !== null, 20_000);
+      expect(children).toHaveLength(5);
+      await until(() => children.every((child) => child.exited), 5_000);
+    } finally {
+      await supervisor.shutdown();
+      setSpawner(real);
+    }
+  }, 30_000);
+
+  it("keeps a layout eligible for recovery and leaves healthy plugins alone", async () => {
+    let starts = 0;
+    const onFailed = vi.fn();
+    const supervisor = new SandboxSupervisor(config());
+    try {
+      await supervisor.register(
+        spec("healthy", plugin("healthy", "export function activate() {}"), {
+          sandbox: { alwaysOn: true },
+        }),
+      );
+      await supervisor.register(
+        spec(
+          "layout",
+          plugin(
+            "layout",
+            `export async function activate(ctx) {
+              const attempt = await ctx.attempt();
+              if (attempt <= 5) setTimeout(() => process.exit(3), 150);
+            }`,
+          ),
+          {
+            capabilities: ["ui:layout"],
+            onFailed,
+            ctx: { attempt: () => ++starts },
+          },
+        ),
+      );
+      await until(
+        () =>
+          starts === 6 &&
+          supervisor.status().find((item) => item.pluginId === "layout")
+            ?.state === "ready",
+        20_000,
+      );
+      const statuses = supervisor.status();
+      expect(onFailed).not.toHaveBeenCalled();
+      expect(statuses.find((item) => item.pluginId === "layout")?.state).toBe(
+        "ready",
+      );
+      expect(
+        statuses.find((item) => item.pluginId === "healthy"),
+      ).toMatchObject({
+        state: "ready",
+        crashes: 0,
+      });
+    } finally {
+      await supervisor.shutdown();
+    }
+  }, 30_000);
+
   it("kills a plugin that stops answering and starts it again", async () => {
     let starts = 0;
     const supervisor = new SandboxSupervisor(config({ healthTimeoutMs: 400 }));
@@ -682,6 +943,59 @@ export async function deactivate() {
     );
     await until(() => starts >= 2, 15_000);
     expect(logged.some((l) => /stopped answering/.test(l.text))).toBe(true);
+    await supervisor.shutdown();
+  }, 30_000);
+
+  it("keeps plugins that went quiet only because core was busy", async () => {
+    let starts = 0;
+    const supervisor = new SandboxSupervisor(config({ healthTimeoutMs: 400 }));
+    for (const id of ["calm-a", "calm-b", "calm-c"]) {
+      await supervisor.register(
+        spec(
+          id,
+          plugin(
+            id,
+            `export async function activate(ctx) { await ctx.report(1); }`,
+          ),
+          { sandbox: { alwaysOn: true }, report: () => starts++ },
+        ),
+      );
+    }
+    await until(() => starts === 3);
+    // Core busy past the health timeout, so every plugin looks quiet at once.
+    const end = Date.now() + 600;
+    while (Date.now() < end) {
+      // busy
+    }
+    // Past the longest the fleet waits (three timeouts).
+    await new Promise((r) => setTimeout(r, 2000));
+    expect(logged.some((l) => /restarting it/.test(l.text))).toBe(false);
+    expect(starts).toBe(3);
+    await supervisor.shutdown();
+  }, 30_000);
+
+  it("keeps a plugin that was paused with the machine", async () => {
+    let starts = 0;
+    const supervisor = new SandboxSupervisor(config({ healthTimeoutMs: 400 }));
+    await supervisor.register(
+      spec(
+        "napper",
+        plugin(
+          "napper",
+          `export async function activate(ctx) { await ctx.report(1); }`,
+        ),
+        { sandbox: { alwaysOn: true }, report: () => starts++ },
+      ),
+    );
+    await until(() => starts === 1);
+    // No health check runs while asleep, like a closed laptop lid.
+    const end = Date.now() + 900;
+    while (Date.now() < end) {
+      // asleep
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(logged.some((l) => /restarting it/.test(l.text))).toBe(false);
+    expect(starts).toBe(1);
     await supervisor.shutdown();
   }, 30_000);
 
@@ -1055,6 +1369,59 @@ describe("methods that hand back a function", () => {
     expect(result).toBe("function");
     expect(calls).toEqual(["open 4", "close 4"]);
   }, 30_000);
+
+  it("preserves awaited rejections without leaving ignored ctx calls unhandled", async () => {
+    let result: unknown;
+    const supervisor = new SandboxSupervisor(config());
+    try {
+      await supervisor.register(
+        spec(
+          "rejected-call",
+          plugin(
+            "rejected-call",
+            `export async function activate(ctx) {
+              void ctx.refuse();
+              const stop = ctx.hosts.trackSession(4);
+              stop();
+              try { await ctx.refuse(); }
+              catch (error) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                await ctx.report(error.code);
+              }
+            }`,
+          ),
+          {
+            sandbox: { alwaysOn: true },
+            report: (value) => {
+              result = value;
+            },
+            ctx: {
+              refuse: () => {
+                throw Object.assign(
+                  new Error("This plugin call has no valid actor"),
+                  {
+                    code: "SANDBOX_TOKEN",
+                  },
+                );
+              },
+              hosts: {
+                trackSession: () => () => {
+                  throw new Error("This plugin call has no valid actor");
+                },
+              },
+            },
+          },
+        ),
+      );
+      await until(() => result !== undefined);
+      expect(result).toBe("SANDBOX_TOKEN");
+    } finally {
+      await supervisor.shutdown();
+    }
+    expect(
+      logged.some((entry) => entry.text.includes("Unhandled rejection")),
+    ).toBe(false);
+  }, 30_000);
 });
 
 describe("asUser in a plugin process", () => {
@@ -1402,6 +1769,10 @@ describe("the sync provider in a plugin process", () => {
       expect(listeners).toEqual(["u1"]);
       controller.abort();
       await until(() => removed === 1 && reports.includes("req closed"), 5_000);
+      const bridge = supervisor["processes"].get("syncp")?.bridge;
+      expect(bridge).toBeDefined();
+      await until(() => bridge!.endpoint.pendingCount === 0, 3_000);
+      expect(bridge!["liveRequests"].size).toBe(0);
     } finally {
       server.close();
       await supervisor.shutdown();

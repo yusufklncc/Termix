@@ -1871,7 +1871,10 @@ export class PluginBridge {
       socketClosed = true;
       this.clientSockets = Math.max(0, this.clientSockets - 1);
       this.sockets.delete(port.sid);
-      this.tokens.revoke(token);
+      // The plugin's own close handler runs after this and calls ctx to put
+      // away what it held; refused there, a tracked session is never released
+      // and its host reads online for good.
+      this.releaseLater(token);
     };
     ws.on("message", (data: Buffer, isBinary: boolean) => {
       touchSocket();
@@ -1978,7 +1981,7 @@ export class PluginBridge {
       if (socketClosed) return;
       socketClosed = true;
       this.clientSockets = Math.max(0, this.clientSockets - 1);
-      this.tokens.revoke(token);
+      this.releaseLater(token);
     };
     pump(socket as unknown as NodeReadable, port, touchSocket);
     port.on("data", (chunk: Uint8Array) => {

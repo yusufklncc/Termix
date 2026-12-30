@@ -25,6 +25,7 @@ import { PassThrough } from "node:stream";
 import { runAsActor } from "../../../plugins/actor.js";
 import {
   PluginBridge,
+  REQUEST_TOKEN_GRACE_MS,
   SOCKET_TOKEN_MS,
   SOCKET_TOUCH_INTERVAL_MS,
   sandboxLog,
@@ -377,6 +378,51 @@ describe("sockets", () => {
     expect(h.bridge.openClientSocketCount()).toBe(0);
   });
 
+  // A plugin releases its tracked session from its own close handler, which
+  // runs after core's. Refused there, the host stayed online for good.
+  it("lets the plugin clean up as the user after a socket closes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = harness();
+      await h.send("ws.route", ["/live", {}]);
+      const onWs = h.ctx.ws.route.mock.calls[0][1] as (
+        c: unknown,
+      ) => Promise<void>;
+      const ws = Object.assign(new EventEmitter(), {
+        OPEN: 1,
+        readyState: 1,
+        bufferedAmount: 0,
+        send: vi.fn(),
+        ping: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        close: vi.fn(),
+      });
+      const opened = onWs({
+        userId: "alice",
+        socket: ws,
+        request: { url: "/live", headers: {} },
+        clientIp: "127.0.0.1",
+        requestOrigin: "http://localhost",
+      });
+      await Promise.resolve();
+      const call = h.replies.find(
+        (r) => r.t === "call" && r.m === "ws.open",
+      ) as Wire & { id: number; k: string };
+      h.deliver({ t: "ok", id: call.id, v: true });
+      await opened;
+
+      ws.emit("close", 1000, Buffer.from("bye"));
+      expect(h.tokens.resolve(call.k, "docker")?.userId).toBe("alice");
+
+      vi.setSystemTime(Date.now() + REQUEST_TOKEN_GRACE_MS);
+      expect(h.tokens.resolve(call.k, "docker")).toBeNull();
+      h.bridge.close("stopped");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("tells the plugin when an API key opened a socket (#1991)", async () => {
     const h = harness();
     await h.send("ws.route", ["/live", {}]);
@@ -513,6 +559,7 @@ describe("sockets", () => {
       vi.advanceTimersByTime(SOCKET_TOKEN_MS / 2 + 60_000);
       expect(h.tokens.resolve(wsToken, "docker")).not.toBeNull();
       ws.emit("close", 1000, Buffer.alloc(0));
+      vi.advanceTimersByTime(REQUEST_TOKEN_GRACE_MS);
       expect(h.tokens.resolve(wsToken, "docker")).toBeNull();
 
       // 2. Raw upgrade: client data and server display frames both refresh token.
@@ -552,6 +599,7 @@ describe("sockets", () => {
       const rawClosed = new Promise<void>((r) => raw.once("close", r));
       raw.destroy();
       await rawClosed;
+      vi.advanceTimersByTime(REQUEST_TOKEN_GRACE_MS);
       expect(h.tokens.resolve(upToken, "docker")).toBeNull();
     } finally {
       vi.useRealTimers();

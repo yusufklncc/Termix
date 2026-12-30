@@ -8,7 +8,8 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
+const { pluginPrepareCommand } = require("./build-plugins.cjs");
 
 const root = path.resolve(__dirname, "..");
 const source = path.join(root, "plugins");
@@ -61,6 +62,16 @@ for (const id of pluginIds) {
   if (!hasTests) {
     skipped.push(id);
     continue;
+  }
+
+  // A suite can import a file the plugin generates. Building does not cover
+  // this: it only builds the plugins in the image profile it was asked for.
+  const prepare = pluginPrepareCommand(pluginDir);
+  if (prepare) {
+    execFileSync(prepare.command, prepare.args, {
+      cwd: pluginDir,
+      stdio: "inherit",
+    });
   }
 
   ran++;

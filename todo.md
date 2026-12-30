@@ -810,3 +810,7 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       iz görülen örnekler ~%14 → 0
 - [x] Köprü logu H.264'süz güncelleme hızını ve hareket sırasındaki en uzun
       boşluğu yazıyor (`updates/s without H.264`)
+- [x] Gerçek Windows, `26.12.2-rdp.49`: kesintisiz pencere gezdirmede sunucu
+      15 sn boyunca saniyede 30-31 güncelleme gönderdi, köprüde bekleyen yok.
+      Yani sınır Windows'un RDP'deki 30 fps tavanı; ötesi için hedefte
+      `DWMFRAMEINTERVAL` gerekir (kullanıcı bu sunucularda istemiyor)

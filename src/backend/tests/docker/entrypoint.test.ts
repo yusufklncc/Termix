@@ -6,11 +6,14 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const entrypoint = path.resolve(__dirname, "../../../../docker/entrypoint.sh");
 
-/** The chown_data function from the entrypoint, as written there. */
-function chownDataFunction(): string {
+/** A function from the entrypoint, as written there. */
+function shellFunction(name: string): string {
   const text = fs.readFileSync(entrypoint, "utf8");
-  const match = /^chown_data\(\) \{\n[\s\S]*?\n\}\n/m.exec(text);
-  if (!match) throw new Error("chown_data not found in entrypoint.sh");
+  const match = new RegExp(
+    `^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}\\n`,
+    "m",
+  ).exec(text);
+  if (!match) throw new Error(`${name} not found in entrypoint.sh`);
   return match[0];
 }
 
@@ -46,7 +49,12 @@ describe.skipIf(process.platform === "win32")("entrypoint chown_data", () => {
 
     execFileSync(
       "sh",
-      ["-c", `${chownDataFunction()}chown_data node:node "$1"`, "sh", data],
+      [
+        "-c",
+        `${shellFunction("chown_data")}chown_data node:node "$1"`,
+        "sh",
+        data,
+      ],
       { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
     );
 
@@ -64,3 +72,57 @@ describe.skipIf(process.platform === "win32")("entrypoint chown_data", () => {
     ).toEqual([]);
   });
 });
+
+describe.skipIf(process.platform === "win32")(
+  "entrypoint chown_shipped",
+  () => {
+    let dir = "";
+
+    afterEach(() => {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    function run(user: string, group: string): string[] {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "entrypoint-"));
+      const html = path.join(dir, "html");
+      const bin = path.join(dir, "bin");
+      const log = path.join(dir, "chown.log");
+      fs.mkdirSync(html);
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(html, "index.html"), "");
+      fs.writeFileSync(
+        path.join(bin, "chown"),
+        `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> "${log}"; done\n`,
+        { mode: 0o755 },
+      );
+      execFileSync(
+        "sh",
+        [
+          "-c",
+          `${shellFunction("chown_shipped")}chown_shipped "$1" "$2" "$3"`,
+          "sh",
+          user,
+          group,
+          html,
+        ],
+        { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
+      );
+      return fs.existsSync(log)
+        ? fs.readFileSync(log, "utf8").trim().split("\n")
+        : [];
+    }
+
+    // Touching a file that is already right copies it out of the image.
+    it("does not touch files that already have the right owner", () => {
+      expect(run(String(process.getuid!()), String(process.getgid!()))).toEqual(
+        [],
+      );
+    });
+
+    it("hands over files that belong to someone else", () => {
+      const args = run("54321", "54321");
+      expect(args).toContain("54321:54321");
+      expect(args).toContain(path.join(dir, "html", "index.html"));
+    });
+  },
+);

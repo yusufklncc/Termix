@@ -10,6 +10,14 @@ chown_data() {
     find "$2" -path "$2/plugin-data/*" -prune -o -exec chown -h "$1" {} + 2>/dev/null || true
 }
 
+# Files that ship in the image, handed over only where the owner is wrong.
+# chown copies a file up from the image's layer even when it changes nothing,
+# and on Docker over ZFS every copy waits for a whole transaction group: the
+# frontend's few thousand files held the start up for minutes.
+chown_shipped() {
+    find "$3" \( ! -user "$1" -o ! -group "$2" \) -exec chown -h "$1:$2" {} + 2>/dev/null || true
+}
+
 if [ "$(id -u)" = "0" ] && [ "$TERMIX_PLUGIN_LAUNCHER" != "1" ]; then
     if [ "$PUID" = "0" ]; then
         echo "Running as root (PUID=0, PGID=$PGID)"
@@ -24,7 +32,7 @@ if [ "$(id -u)" = "0" ] && [ "$TERMIX_PLUGIN_LAUNCHER" != "1" ]; then
         chown_data node:node /app/data
         chown -R node:node /app/uploads /tmp/nginx 2>/dev/null || true
         # /app/html is patched in place below, unless it is read-only.
-        if [ -w /app/html ]; then chown -R node:node /app/html 2>/dev/null || true; fi
+        if [ -w /app/html ]; then chown_shipped node node /app/html; fi
 
         echo "User node is now UID: $PUID, GID: $PGID"
     fi

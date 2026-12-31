@@ -39,6 +39,13 @@ export interface RemoteFile {
   directory: boolean;
 }
 
+/** A file of this computer, or a folder when there is no file. */
+export interface OfferedItem {
+  /** With backslashes, as the other side writes it. */
+  path: string;
+  file: File | null;
+}
+
 export interface SavedFile {
   name: string;
   data: Blob;
@@ -52,8 +59,12 @@ export type FileActivity =
   /** On the remote clipboard, waiting to be pasted there. */
   | { kind: "offered"; names: string[] }
   | { kind: "sending"; names: string[]; percent: number }
-  /** Not offered: too large, a folder, or too many. */
-  | { kind: "not-offered"; names: string[] };
+  /** Not offered: too large, or too many. */
+  | { kind: "not-offered"; names: string[] }
+  /** Switched off for this host, or by the server itself. */
+  | { kind: "unavailable"; names: string[] }
+  /** Files copied here may be waiting; only Ctrl+V can bring them. */
+  | { kind: "paste-hint"; names: string[] };
 
 export function parseRemoteFiles(
   payload: Uint8Array,
@@ -102,17 +113,26 @@ export function safePath(path: string): string {
   return parts.join("/") || "file";
 }
 
-function encodeOffer(offerId: number, files: File[]): Uint8Array {
-  const names = files.map((file) => new TextEncoder().encode(file.name));
+/** What was copied, rather than everything that lies in it. */
+function topNames(files: { path: string }[]): string[] {
+  return [...new Set(files.map((file) => safePath(file.path).split("/")[0]))];
+}
+
+function encodeOffer(offerId: number, items: OfferedItem[]): Uint8Array {
+  // A folder is told by the separator it ends in.
+  const names = items.map(({ path, file }) =>
+    new TextEncoder().encode(file ? path : `${path}\\`),
+  );
   const total = names.reduce((sum, name) => sum + 10 + name.length, 8);
   const out = new Uint8Array(total);
   const view = new DataView(out.buffer);
   view.setUint32(0, offerId, true);
-  view.setUint32(4, files.length, true);
+  view.setUint32(4, items.length, true);
   let at = 8;
-  files.forEach((file, i) => {
-    view.setUint32(at, file.size >>> 0, true);
-    view.setUint32(at + 4, Math.floor(file.size / 0x100000000), true);
+  items.forEach(({ file }, i) => {
+    const size = file?.size ?? 0;
+    view.setUint32(at, size >>> 0, true);
+    view.setUint32(at + 4, Math.floor(size / 0x100000000), true);
     view.setUint16(at + 8, names[i].length, true);
     out.set(names[i], at + 10);
     at += 10 + names[i].length;
@@ -138,31 +158,42 @@ export function createFileClipboard({
 }) {
   /* ---- from here to there ---- */
 
-  const offers = new Map<number, File[]>();
+  const offers = new Map<number, OfferedItem[]>();
+  /** Until the server has said that it takes files, it does not. */
+  let usable = false;
+  const onCapability = (payload: Uint8Array) => {
+    usable = payload[0] === 1;
+  };
   let offerId = 0;
   /** How far each file of the offer being pasted has been read. */
   let sent = new Map<number, number>();
   let sendingOffer = 0;
 
   /** Returns whether anything was put on the remote clipboard. */
-  const offer = (candidates: File[]): boolean => {
-    const files = candidates.filter(
-      (file) =>
-        file.size <= MAX_FILE_BYTES && file.name.length < 260 && file.name,
+  const offer = (items: OfferedItem[]): boolean => {
+    if (items.length === 0) return false;
+    if (!usable) {
+      onActivity({ kind: "unavailable", names: topNames(items) });
+      return false;
+    }
+    // All of it or none: a folder that arrives with files missing looks whole.
+    const refused = items.filter(
+      ({ path, file }) =>
+        (file?.size ?? 0) > MAX_FILE_BYTES || path.length > 258,
     );
-    if (files.length === 0 || files.length > MAX_FILES) {
+    if (refused.length > 0 || items.length > MAX_FILES) {
       onActivity({
         kind: "not-offered",
-        names: candidates.map((file) => file.name),
+        names: topNames(refused.length > 0 ? refused : items),
       });
       return false;
     }
     offerId++;
-    offers.set(offerId, files);
+    offers.set(offerId, items);
     for (const id of offers.keys())
       if (id <= offerId - KEPT_OFFERS) offers.delete(id);
-    send("FOFR", encodeOffer(offerId, files));
-    onActivity({ kind: "offered", names: files.map((file) => file.name) });
+    send("FOFR", encodeOffer(offerId, items));
+    onActivity({ kind: "offered", names: topNames(items) });
     return true;
   };
 
@@ -180,9 +211,9 @@ export function createFileClipboard({
     const [streamId, from, index, low, high, length] = [
       0, 4, 8, 12, 16, 20,
     ].map((at) => view.getUint32(at, true));
-    const files = offers.get(from);
-    const file = files?.[index];
-    if (!files || !file) return answer(streamId, null);
+    const items = offers.get(from);
+    const file = items?.[index]?.file;
+    if (!items || !file) return answer(streamId, null);
     if (length === 0)
       return answer(
         streamId,
@@ -206,9 +237,9 @@ export function createFileClipboard({
       index,
       Math.max(sent.get(index) ?? 0, Math.min(position + length, file.size)),
     );
-    const total = files.reduce((sum, f) => sum + f.size, 0);
+    const total = items.reduce((sum, { file: f }) => sum + (f?.size ?? 0), 0);
     const done = [...sent.values()].reduce((sum, n) => sum + n, 0);
-    const names = files.map((f) => f.name);
+    const names = topNames(items);
     if (done >= total) {
       sendingOffer = 0;
       onActivity(null);
@@ -250,10 +281,6 @@ export function createFileClipboard({
     });
 
   const release = (listId: number) => send("FREL", u32(listId));
-
-  const topNames = (files: RemoteFile[]) => [
-    ...new Set(files.map((file) => safePath(file.path).split("/")[0])),
-  ];
 
   const showList = () =>
     onActivity(
@@ -403,5 +430,21 @@ export function createFileClipboard({
     offers.clear();
   };
 
-  return { offer, onAsk, onRemoteList, onPiece, save, dismiss, close };
+  /** Says how to bring files, unless something is being shown already. */
+  const hint = () => {
+    if (usable && !saving && !list && !sendingOffer)
+      onActivity({ kind: "paste-hint", names: [] });
+  };
+
+  return {
+    offer,
+    onCapability,
+    onAsk,
+    onRemoteList,
+    onPiece,
+    save,
+    dismiss,
+    hint,
+    close,
+  };
 }

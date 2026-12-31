@@ -853,4 +853,13 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
 - [x] Uzakta dosya kopyalayıp sekmeye tıklayınca eski yerel metin uzak panonun
       üstüne yazılıyordu; artık aynı metin ikinci kez gönderilmiyor
 - [ ] Windows Gezgini ile dosya aktarımı denenmedi
-- Olmayan: panoda resim, Mac'te `Cmd+V` ile dosya
+
+## Faz 18 — Panoda resim ve klasör (dal `feat/rdp-clipboard-images`, 2026-12-31)
+
+- [x] Kullanıcı Windows'ta denedi: kopyaladığı dosya uzakta sağ tık menüsünde
+      yoktu. Tarayıcı dosyayı yalnız `Ctrl+V` ile veriyor → sağ tıkta ipucu
+- [x] Resim iki yönde (`CF_DIB`), klasör gönderme, Mac'te `Cmd+V`
+- [x] Dosya kopyalama kapalıysa sekme bunu söylüyor (`FCAP`)
+- [x] Deneme sunucusunda 2014x1250 resim piksel piksel aynı; gerçek xrdp
+      masaüstünde resim ve dosya iki yönde doğru. xrdp klasör desteklemiyor
+- [ ] Windows Gezgini ve Mac'te gerçek kullanım denenmedi

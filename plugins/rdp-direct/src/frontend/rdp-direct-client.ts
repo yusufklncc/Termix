@@ -3,6 +3,8 @@ import { attachKeyboardLock, type KeyboardLockState } from "./keyboard-lock.ts";
 // new Worker(new URL(...)), and the decoder has to be off the main thread.
 import decoderWorkerUrl from "./generated/rdp-decoder.worker.js?url";
 import { encodeRdpFrame, readHelo, RdpFrameReader } from "./rdp-wire.ts";
+import { packedDibToPng, pngToPackedDib } from "./clipboard-image.ts";
+import { collectItems } from "./dropped-files.ts";
 import {
   createFileClipboard,
   type FileActivity,
@@ -110,6 +112,7 @@ const MIN_DESKTOP_EDGE = 200;
  * before the paste that is for it. It says nothing when it has. */
 const TEXT_SETTLE_MS = 60;
 const FILES_SETTLE_MS = 250;
+const IMAGE_SETTLE_MS = 120;
 /* The browser's own paste event follows the key at once, or not at all. */
 const PASTE_EVENT_MS = 80;
 
@@ -193,6 +196,11 @@ export function connectRdpDirect({
   url.searchParams.set("copyRects", "1");
   // The same for files: a paste would wait for an answer that never comes.
   url.searchParams.set("files", "1");
+  if (
+    typeof CompressionStream !== "undefined" &&
+    typeof OffscreenCanvas !== "undefined"
+  )
+    url.searchParams.set("images", "1");
 
   const worker = new Worker(decoderWorkerUrl, { type: "module" });
 
@@ -304,23 +312,103 @@ export function connectRdpDirect({
     return true;
   };
 
-  const sendClipboardToRemote = () => {
+  /* ---- pictures ---- */
+
+  /** The picture on offer to the remote desktop, until it is asked for. */
+  let offeredImage: Blob | null = null;
+  /** The picture both sides have, by size and first bytes. */
+  let sharedImage = "";
+  /*
+   * Whether what is on the local clipboard may be new. Reading a picture makes
+   * the browser encode it, so it is not done on every click: copying one takes
+   * leaving the window.
+   */
+  let mayHaveChanged = true;
+
+  const imageSignature = async (png: Blob) => {
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      await png.arrayBuffer(),
+    );
+    return new Uint8Array(digest).join();
+  };
+
+  const offerImage = async (png: Blob): Promise<boolean> => {
+    const signature = await imageSignature(png);
+    if (remoteIsNewer || signature === sharedImage) return false;
+    sharedImage = signature;
+    sharedText = null;
+    offeredImage = png;
+    send("IOFR", new Uint8Array(0));
+    return true;
+  };
+
+  /** The remote desktop pastes the picture. No answer would hang it there. */
+  const sendImage = async () => {
+    try {
+      if (!offeredImage) throw new Error("no picture");
+      send("IDAT", await pngToPackedDib(offeredImage));
+    } catch {
+      send("IDAT", new Uint8Array(0));
+    }
+  };
+
+  const readLocalImage = async (): Promise<Blob | null> => {
+    const items = await navigator.clipboard.read();
+    const item = items.find(({ types }) => types.includes("image/png"));
+    return item ? item.getType("image/png") : null;
+  };
+
+  const receiveImage = async (payload: Uint8Array) => {
+    remoteIsNewer = true;
+    sharedText = null;
+    try {
+      const png = await packedDibToPng(payload);
+      if (!png || closed) return;
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": png }),
+      ]);
+      // Read back, since the browser stores a picture of its own making: known
+      // by that, it is not taken for one the viewer copied.
+      const stored = await readLocalImage();
+      if (stored) sharedImage = await imageSignature(stored);
+    } catch {
+      // Not focused, or not allowed: this one stays on the remote side.
+    }
+  };
+
+  /* A copied file is the one thing a page is not told about: the clipboard
+   * reads as empty. The remote menu's Paste stays grey then, with nothing on
+   * screen to say why, so whoever opens it is told what does work. */
+  const offerLocalClipboard = async (opensMenu: boolean) => {
     if (isFirefoxBrowser() || !navigator.clipboard?.readText) return;
     if (remoteIsNewer) return;
-    navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (!remoteIsNewer) sendText(text);
-      })
-      // Denied permission or an unfocused document. Neither is worth
-      // reporting: the session works, this one direction does not.
-      .catch(() => {});
+    const text = await navigator.clipboard.readText();
+    if (remoteIsNewer) return;
+    if (text) {
+      sendText(text);
+      return;
+    }
+    if (!mayHaveChanged) return;
+    mayHaveChanged = opensMenu ? false : mayHaveChanged;
+    const png = await readLocalImage().catch(() => null);
+    if (png) {
+      mayHaveChanged = false;
+      await offerImage(png);
+    } else if (opensMenu && offeredFiles === "") files.hint();
+  };
+
+  const sendClipboardToRemote = (opensMenu = false) => {
+    // Denied permission or an unfocused document. Neither is worth
+    // reporting: the session works, this one direction does not.
+    offerLocalClipboard(opensMenu).catch(() => {});
   };
 
   const receiveClipboard = (payload: Uint8Array) => {
     const text = new TextDecoder().decode(payload);
     if (!text) return;
     sharedText = text;
+    sharedImage = "";
     remoteIsNewer = false;
     if (!navigator.clipboard?.writeText) return;
     navigator.clipboard.writeText(text).catch(() => {});
@@ -354,34 +442,39 @@ export function connectRdpDirect({
     if (!isFileDrag(event) || !event.dataTransfer) return;
     // Without this the browser leaves Termix to open the file.
     event.preventDefault();
-    const dropped = [...event.dataTransfer.items]
-      // A folder comes as a File too, one that cannot be read.
-      .filter((item) => !item.webkitGetAsEntry?.()?.isDirectory)
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
-    if (files.offer(dropped)) remoteIsNewer = true;
     surface.focus();
+    void collectItems(event.dataTransfer)
+      .then((items) => {
+        if (!closed && files.offer(items)) remoteIsNewer = true;
+      })
+      // Gone from this computer between the drop and the reading.
+      .catch(() => {});
   };
 
   /** Puts what a paste event carries on the remote clipboard, if it is new. */
-  const takeFromPaste = (data: DataTransfer | null): number => {
+  const takeFromPaste = async (data: DataTransfer | null): Promise<number> => {
     if (!data || remoteIsNewer) return 0;
     // A copied picture comes as a file the browser has just made up.
-    const pasted = [...data.files].filter(
-      (file) =>
-        file.name !== "image.png" || Date.now() - file.lastModified > 2000,
-    );
+    const isPicture = (file: File) =>
+      file.name === "image.png" && Date.now() - file.lastModified < 2000;
+    const text = data.getData("text/plain");
+    const picture = [...data.files].find(isPicture);
+    const pasted = await collectItems(data, isPicture);
+
     if (pasted.length > 0) {
       const signature = pasted
-        .map((file) => `${file.name}/${file.size}/${file.lastModified}`)
+        .map(
+          ({ path, file }) =>
+            `${path}/${file?.size ?? ""}/${file?.lastModified ?? ""}`,
+        )
         .join("|");
       if (signature === offeredFiles) return 0;
       offeredFiles = signature;
       return files.offer(pasted) ? FILES_SETTLE_MS : 0;
     }
-    if (!sendText(data.getData("text/plain"))) return 0;
     offeredFiles = "";
-    return TEXT_SETTLE_MS;
+    if (text) return sendText(text) ? TEXT_SETTLE_MS : 0;
+    return picture && (await offerImage(picture)) ? IMAGE_SETTLE_MS : 0;
   };
 
   /* ---- cursor ---- */
@@ -430,7 +523,7 @@ export function connectRdpDirect({
     surface.focus();
     // Clicking into the session is the moment before a paste, and the moment
     // the document is certainly focused enough to read the clipboard.
-    sendClipboardToRemote();
+    sendClipboardToRemote(event.button === 2);
     const point = toRemote(event.clientX, event.clientY) ?? last;
     last = point;
 
@@ -476,6 +569,7 @@ export function connectRdpDirect({
    * way a page is given copied files, and in Firefox the only way it is given
    * anything. The remote desktop gets the key after that.
    */
+  const isMac = /mac/i.test(navigator.platform);
   let paste: {
     timer: ReturnType<typeof setTimeout>;
     released: boolean;
@@ -492,6 +586,10 @@ export function connectRdpDirect({
     // Let go of while it waited, Ctrl would be missing from it.
     const ctrl = heldKeys.has("ControlLeft") || heldKeys.has("ControlRight");
     if (!ctrl) key("ControlLeft", true);
+    // A Mac pastes with Cmd, which is the Windows key over there. Let go after
+    // Ctrl went down, not before: on its own it opens the Start menu.
+    for (const meta of ["MetaLeft", "MetaRight"])
+      if (heldKeys.delete(meta)) key(meta, false);
     key("KeyV", true);
     if (released || !ctrl) key("KeyV", false);
     else heldKeys.add("KeyV");
@@ -506,8 +604,14 @@ export function connectRdpDirect({
 
   const onPaste = (event: ClipboardEvent) => {
     event.preventDefault();
-    const wait = takeFromPaste(event.clipboardData);
-    pasteIn(wait);
+    const waiting = paste;
+    // The event is here, so the key no longer goes without it.
+    if (waiting) clearTimeout(waiting.timer);
+    takeFromPaste(event.clipboardData)
+      .catch(() => 0)
+      .then((wait) => {
+        if (waiting && paste === waiting) pasteIn(wait);
+      });
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -515,10 +619,10 @@ export function connectRdpDirect({
     if (!key) return;
     const pastes =
       event.code === "KeyV" &&
-      event.ctrlKey &&
+      (isMac ? event.ctrlKey !== event.metaKey : event.ctrlKey) &&
       !event.shiftKey &&
       !event.altKey &&
-      !event.metaKey;
+      (isMac || !event.metaKey);
     if (pastes && !event.repeat) {
       pressPaste();
       paste = {
@@ -580,8 +684,14 @@ export function connectRdpDirect({
   window.addEventListener("blur", releaseAll);
   const onLeave = () => {
     remoteIsNewer = false;
+    mayHaveChanged = true;
+  };
+  // Back from another window, before the click that opens a menu there.
+  const onReturn = () => {
+    if (surface.contains(document.activeElement)) sendClipboardToRemote();
   };
   window.addEventListener("blur", onLeave);
+  window.addEventListener("focus", onReturn);
   surface.addEventListener("paste", onPaste);
   surface.addEventListener("dragover", onDragOver);
   surface.addEventListener("drop", onDrop);
@@ -642,6 +752,21 @@ export function connectRdpDirect({
       switch (frame.magic) {
         case "CLIP": {
           receiveClipboard(frame.payload);
+          break;
+        }
+
+        case "CIMG": {
+          void receiveImage(frame.payload);
+          break;
+        }
+
+        case "IASK": {
+          void sendImage();
+          break;
+        }
+
+        case "FCAP": {
+          files.onCapability(frame.payload);
           break;
         }
 
@@ -730,6 +855,7 @@ export function connectRdpDirect({
       surface.removeEventListener("blur", releaseAll);
       window.removeEventListener("blur", releaseAll);
       window.removeEventListener("blur", onLeave);
+      window.removeEventListener("focus", onReturn);
       surface.removeEventListener("paste", onPaste);
       surface.removeEventListener("dragover", onDragOver);
       surface.removeEventListener("drop", onDrop);

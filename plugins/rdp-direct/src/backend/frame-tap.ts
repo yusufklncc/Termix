@@ -2,8 +2,9 @@
 const MAX_TAPPED_BYTES = 64 * 1024;
 const HEADER_BYTES = 8;
 
-/** Frames that carry the names or contents of copied files. */
+/** Frames that carry copied files, by name or contents, and pictures. */
 export const FILE_FRAMES: ReadonlySet<string> = new Set([
+  "CIMG",
   "FLST",
   "FGOT",
   "FASK",

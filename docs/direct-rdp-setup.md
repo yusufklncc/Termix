@@ -19,10 +19,10 @@ Guacamole.
 | Hedef makinede ayar yapma imkânı yok                  | **Guacamole** |
 
 Direct yolda **olanlar:** görüntü, klavye, fare, uzak imleç, pencereye uyan çözünürlük,
-pano (metin ve dosya, çift yönlü), ses, yazdırma (host ayarı), oturum kaydı,
+pano (metin, resim ve dosya, çift yönlü), ses, yazdırma (host ayarı), oturum kaydı,
 ayrılmış tarayıcı kısayolları (Chromium'da).
 
-Direct yolda **olmayanlar:** sürücü bağlama (RDPDR), panoda resim, RemoteApp,
+Direct yolda **olmayanlar:** sürücü bağlama (RDPDR), RemoteApp,
 çoklu monitör, oturum paylaşımı. Ayrıntı ve
 gerekçeler: [`phase3-direct-rdp-gaps.md`](phase3-direct-rdp-gaps.md).
 
@@ -194,14 +194,17 @@ bir oturumda hiçbiri çalışmaz. Üçüncü adım bildirimle duyurulur.
 
 ### Dosya kopyala-yapıştır
 
-- **Buradan oraya:** dosyayı sekmenin üstüne sürükleyip bırakın ya da kopyalayıp
-  uzak masaüstünde bir klasördeyken `Ctrl+V` yapın. Bırakılan dosya da orada
-  `Ctrl+V` ile yapışır. Klasör ve 2 GB üstü dosya olmaz.
-- **Oradan buraya:** uzakta `Ctrl+C` yapınca sekmede "Save" çıkar. Bir sayfa
-  yerel panoya dosya koyamaz, bu yüzden dosya tarayıcının indirmelerine gider;
-  birden çok dosya ya da klasör tek `.zip` olur.
-- Mac'te kopyalanmış dosya `Ctrl+V` ile gelmez (tarayıcı orada `Cmd+V` bekler);
-  sürükleyip bırakmak çalışır.
+- **Buradan oraya:** dosyayı ya da klasörü sekmenin üstüne sürükleyip bırakın,
+  veya kopyalayıp uzak masaüstünde bir klasördeyken `Ctrl+V` (Mac'te `Cmd+V`)
+  yapın. Tek dosya en çok 2 GB, toplam 1000 öğe.
+- **Sağ tık → Yapıştır yeni kopyalanan dosyayı görmez.** Tarayıcı, kopyalanan
+  dosyayı sayfaya yalnızca `Ctrl+V` basılınca verir; ondan sonra menü de çalışır.
+  Sekme bunu sağ tıkta hatırlatır.
+- **Oradan buraya:** uzakta kopyalayınca sekmede "Save" çıkar. Bir sayfa yerel
+  panoya dosya koyamaz, bu yüzden dosya tarayıcının indirmelerine gider; birden
+  çok dosya ya da klasör tek `.zip` olur.
+- **Resim** iki yönde de panodan panoya geçer, ekran görüntüsü dahil.
+- xrdp sunucuları klasör kopyalamayı desteklemez (dosya ve resim çalışır).
 - Host başına kapatılabilir: **Copy and paste files**. Sunucu ilkesi pano
   yönlendirmeyi kapatıyorsa zaten çalışmaz.
 - İçerik oturum kaydına girmez.

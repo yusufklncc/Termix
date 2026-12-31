@@ -127,6 +127,7 @@ export async function runSession({
     ignoreCert: true,
     printer: settings.printing,
     copyRects: url.searchParams.get("copyRects") === "1",
+    imageClipboard: url.searchParams.get("images") === "1",
     fileClipboard: settings.files && url.searchParams.get("files") === "1",
   };
 

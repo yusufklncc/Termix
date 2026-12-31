@@ -130,6 +130,8 @@ const FILE_NOTE_MS: Record<FileActivity["kind"], number> = {
   offered: 12_000,
   sending: 15_000,
   "not-offered": 20_000,
+  "paste-hint": 15_000,
+  unavailable: 15_000,
 };
 
 function formatBytes(bytes: number): string {
@@ -504,6 +506,10 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
               percent: activity.percent,
             }),
           };
+        case "unavailable":
+          return { ...notice, text: t("rdpDirect.filesUnavailable") };
+        case "paste-hint":
+          return { ...notice, text: t("rdpDirect.filesPasteHint") };
         case "not-offered":
           return { ...notice, text: t("rdpDirect.filesNotOffered", { names }) };
       }

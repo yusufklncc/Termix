@@ -12,6 +12,9 @@ const bytes = (text: string) => new TextEncoder().encode(text);
 const words = (...values: number[]) =>
   new Uint8Array(new Uint32Array(values).buffer);
 
+const offered = (...files: File[]) =>
+  files.map((file) => ({ path: file.name, file }));
+
 interface Entry {
   path: string;
   data?: Uint8Array;
@@ -66,6 +69,7 @@ beforeEach(() => {
     },
   });
 });
+beforeEach(() => clipboard.onCapability(new Uint8Array([1])));
 afterEach(() => clipboard.close());
 
 const copyThere = (listId: number, entries: Entry[]) => {
@@ -169,7 +173,7 @@ describe("a file offered to the remote desktop", () => {
       .map((f) => [f.payload[0], f.payload[4], [...f.payload.slice(5)]]);
 
   it("is handed over in the pieces the server asks for", async () => {
-    expect(clipboard.offer([new File(["hello"], "ş.txt")])).toBe(true);
+    expect(clipboard.offer(offered(new File(["hello"], "ş.txt")))).toBe(true);
     const offer = sent[0].payload;
     expect(offer.slice(0, 16)).toEqual(words(1, 1, 5, 0));
     expect(new TextDecoder().decode(offer.slice(18))).toBe("ş.txt");
@@ -187,8 +191,8 @@ describe("a file offered to the remote desktop", () => {
   });
 
   it("stays readable for a paste that runs while another is copied", async () => {
-    clipboard.offer([new File(["old"], "a")]);
-    clipboard.offer([new File(["new"], "a")]);
+    clipboard.offer(offered(new File(["old"], "a")));
+    clipboard.offer(offered(new File(["new"], "a")));
     await ask(1, 1, 0, 3);
     await ask(2, 2, 0, 3);
     await ask(3, 99, 0, 3);
@@ -199,10 +203,38 @@ describe("a file offered to the remote desktop", () => {
     ]);
   });
 
+  it("takes a folder with what lies in it, or not at all", async () => {
+    const inside = { path: "docs\\a.txt", file: new File(["A"], "a.txt") };
+    expect(clipboard.offer([{ path: "docs", file: null }, inside])).toBe(true);
+    const names = new TextDecoder("latin1").decode(sent[0].payload);
+    expect(names).toContain("docs\\\u0001");
+    expect(names).toContain("docs\\a.txt");
+    expect(activity.at(-1)).toEqual({ kind: "offered", names: ["docs"] });
+
+    const huge = new File([], "b.iso");
+    Object.defineProperty(huge, "size", { value: 3e9 });
+    expect(
+      clipboard.offer([
+        { path: "docs", file: null },
+        inside,
+        { path: "docs\\b.iso", file: huge },
+      ]),
+    ).toBe(false);
+  });
+
+  it("is not announced to a host that takes no files", () => {
+    clipboard.onCapability(new Uint8Array([0]));
+    expect(clipboard.offer(offered(new File(["x"], "a")))).toBe(false);
+    expect(sent).toHaveLength(0);
+    expect(activity.at(-1)).toMatchObject({ kind: "unavailable" });
+    clipboard.hint();
+    expect(activity).toHaveLength(1);
+  });
+
   it("says so when there is nothing it can offer", () => {
     const huge = new File([], "big.iso");
     Object.defineProperty(huge, "size", { value: 3e9 });
-    expect(clipboard.offer([huge])).toBe(false);
+    expect(clipboard.offer(offered(huge))).toBe(false);
     expect(sent).toHaveLength(0);
     expect(activity.at(-1)).toEqual({
       kind: "not-offered",

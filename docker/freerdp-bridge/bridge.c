@@ -63,6 +63,8 @@
 #define MAX_PRINT_JOB_BYTES (256u * 1024u * 1024u)
 
 #define MAX_CLIPBOARD_BYTES (2u * 1024u * 1024u)
+/* A picture is uncompressed on the clipboard: an 8K screen is this much. */
+#define MAX_CLIPBOARD_IMAGE_BYTES (128u * 1024u * 1024u)
 /* Files offered or listed at once; the name is a fixed 260 characters each. */
 #define MAX_CLIPBOARD_FILES 1000u
 #define MAX_PINNED_OFFERS 16u
@@ -292,11 +294,21 @@ typedef struct
 		UINT32 offerId;
 		BOOL used;
 	} pinned[MAX_PINNED_OFFERS];
+	/* The browser holds a picture. Its pixels are fetched when the server
+	 * pastes, not when it is copied; `imageAsked` is that fetch. */
+	BOOL wantImages;
+	BOOL offeredImage;
+	BOOL imageAsked;
 	/* The files last copied on the remote side; also what they are pinned as. */
 	UINT32 remoteListId;
 	/* What was asked of the server and not answered yet, in order: the answer
 	 * does not say which format it is in. */
-	BOOL awaited[MAX_AWAITED];
+	enum
+	{
+		AWAIT_TEXT,
+		AWAIT_FILES,
+		AWAIT_IMAGE
+	} awaited[MAX_AWAITED];
 	UINT32 awaitedCount;
 } termixContext;
 
@@ -1987,7 +1999,11 @@ static UINT tx_SurfaceCommand(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COM
  *   browser copy -> FOFR -> we announce FileGroupDescriptorW
  *                -> ServerFileContentsRequest -> FASK -> FDAT -> the answer
  *
- * Images are out of scope.
+ * Pictures are CF_DIB, which is raw pixels, so they cross the wire deflated:
+ *
+ *   remote copy  -> we request CF_DIB -> CIMG to the browser
+ *   browser copy -> IOFR -> we announce CF_DIB
+ *                -> ServerFormatDataRequest -> IASK -> IDAT -> the answer
  */
 
 static UINT tx_cliprdr_send_format_list(termixContext* ctx)
@@ -1998,8 +2014,9 @@ static UINT tx_cliprdr_send_format_list(termixContext* ctx)
 	CLIPRDR_FORMAT format = { 0 };
 	pthread_mutex_lock(&ctx->clipboardLock);
 	const BOOL files = ctx->offeredFiles != NULL;
+	const BOOL image = ctx->offeredImage;
 	pthread_mutex_unlock(&ctx->clipboardLock);
-	format.formatId = files ? FILE_LIST_FORMAT_ID : CF_UNICODETEXT;
+	format.formatId = files ? FILE_LIST_FORMAT_ID : image ? CF_DIB : CF_UNICODETEXT;
 	format.formatName = files ? FILE_LIST_FORMAT_NAME : NULL;
 
 	CLIPRDR_FORMAT_LIST list = { 0 };
@@ -2088,6 +2105,12 @@ static void offer_files(termixContext* ctx, const BYTE* payload, UINT32 length)
 		file->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
 		file->nFileSizeLow = read_u32(payload + at);
 		file->nFileSizeHigh = read_u32(payload + at + 4);
+		/* A folder is a name that ends in its separator. */
+		if (name[nameLength - 1] == '\\')
+		{
+			name[nameLength - 1] = '\0';
+			file->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+		}
 		if (ConvertUtf8ToWChar(name, file->cFileName, 260) <= 0)
 			break;
 		at += 10 + nameLength;
@@ -2109,9 +2132,75 @@ static void offer_files(termixContext* ctx, const BYTE* payload, UINT32 length)
 	ctx->offeredFiles = serialised;
 	ctx->offeredFilesLength = serialisedLength;
 	ctx->offerId = read_u32(payload);
+	ctx->offeredImage = FALSE;
 	pthread_mutex_unlock(&ctx->clipboardLock);
 
+	fprintf(stderr, "[%s] clipboard: browser offers %u files\n", TAG, count);
+	fflush(stderr);
 	tx_cliprdr_send_format_list(ctx);
+}
+
+static void offer_image(termixContext* ctx)
+{
+	if (!ctx->wantImages)
+		return;
+	pthread_mutex_lock(&ctx->clipboardLock);
+	free(ctx->offeredFiles);
+	ctx->offeredFiles = NULL;
+	ctx->offeredImage = TRUE;
+	pthread_mutex_unlock(&ctx->clipboardLock);
+
+	fprintf(stderr, "[%s] clipboard: browser offers a picture\n", TAG);
+	fflush(stderr);
+	tx_cliprdr_send_format_list(ctx);
+}
+
+/* The picture the server asked for: u32 length, then that much, deflated.
+ * Empty when the browser no longer has it. */
+static void answer_server_image(termixContext* ctx, const BYTE* payload, UINT32 length)
+{
+	pthread_mutex_lock(&ctx->clipboardLock);
+	const BOOL asked = ctx->imageAsked;
+	ctx->imageAsked = FALSE;
+	pthread_mutex_unlock(&ctx->clipboardLock);
+	if (!asked || !ctx->cliprdr || !ctx->cliprdr->ClientFormatDataResponse)
+		return;
+
+	BYTE* dib = NULL;
+	uLongf size = length > 4 ? read_u32(payload) : 0;
+	const UINT32 expected = (UINT32)size;
+	if (size > 0 && size <= MAX_CLIPBOARD_IMAGE_BYTES && (dib = (BYTE*)malloc(size)) &&
+	    (uncompress(dib, &size, payload + 4, length - 4) != Z_OK || size != expected))
+	{
+		free(dib);
+		dib = NULL;
+	}
+
+	CLIPRDR_FORMAT_DATA_RESPONSE response = { 0 };
+	response.common.msgType = CB_FORMAT_DATA_RESPONSE;
+	response.common.msgFlags = dib ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+	response.common.dataLen = dib ? expected : 0;
+	response.requestedFormatData = dib;
+	ctx->cliprdr->ClientFormatDataResponse(ctx->cliprdr, &response);
+	free(dib);
+}
+
+/* A picture copied on the remote side, the same way round. */
+static void send_remote_image(termixContext* ctx, const BYTE* dib, UINT32 length)
+{
+	uLongf packed = compressBound(length);
+	BYTE* payload = (BYTE*)malloc(4 + packed);
+	if (!payload)
+		return;
+	put_u32(payload, length);
+	/* The fastest level: a screen is flat enough for it, and the viewer is
+	 * waiting to paste. */
+	if (compress2(payload + 4, &packed, dib, length, 1) == Z_OK &&
+	    4 + packed <= MAX_FRAME_PAYLOAD)
+		wire_send(ctx, "CIMG", payload, (UINT32)(4 + packed));
+	else
+		send_remote_files(ctx, NULL, 0);
+	free(payload);
 }
 
 /* A piece of a file is wanted by the browser. No length asks for the size.
@@ -2281,6 +2370,10 @@ static UINT tx_cliprdr_ServerCapabilities(CliprdrClientContext* context,
 	        ctx->wantFiles ? "on" : "off", ctx->serverFiles ? "allows" : "does not allow",
 	        ctx->serverLocks ? ", pins" : "");
 	fflush(stderr);
+	/* Whether offering files makes sense at all: the setting and the server's
+	 * own policy are not known to the browser otherwise. */
+	const BYTE usable = ctx->wantFiles && ctx->serverFiles;
+	wire_send(ctx, "FCAP", &usable, 1);
 	return CHANNEL_RC_OK;
 }
 
@@ -2342,6 +2435,7 @@ static UINT tx_cliprdr_ServerFormatList(CliprdrClientContext* context,
 
 	UINT32 text = 0;
 	UINT32 files = 0;
+	UINT32 image = 0;
 	for (UINT32 i = 0; i < formatList->numFormats; i++)
 	{
 		const UINT32 id = formatList->formats[i].formatId;
@@ -2353,17 +2447,23 @@ static UINT tx_cliprdr_ServerFormatList(CliprdrClientContext* context,
 			text = id;
 		else if (name && strcmp(name, FILE_LIST_FORMAT_NAME) == 0)
 			files = id;
+		else if (id == CF_DIB)
+			image = id;
 	}
+	if (!ctx->wantImages)
+		image = 0;
 	if (!ctx->wantFiles || !ctx->serverFiles)
 		files = 0;
 
 	/* The browser is told about every copy, transferable or not: until the
 	 * viewer copies something of their own, this is the newer clipboard and
 	 * must not be replaced by theirs. */
-	if (ctx->wantFiles && formatList->numFormats > 0 && files == 0 && text == 0)
+	if (ctx->wantFiles && formatList->numFormats > 0 && files == 0 && text == 0 && image == 0)
 		send_remote_files(ctx, NULL, 0);
 
-	const UINT32 wanted = files ? files : text;
+	/* Text before a picture: an office program offers both for the same thing,
+	 * and there the picture is the lesser one. */
+	const UINT32 wanted = files ? files : text ? text : image;
 	if (wanted == 0 || !context->ClientFormatDataRequest)
 		return CHANNEL_RC_OK;
 
@@ -2383,7 +2483,7 @@ static UINT tx_cliprdr_ServerFormatList(CliprdrClientContext* context,
 
 	if (ctx->awaitedCount == MAX_AWAITED)
 		return CHANNEL_RC_OK;
-	ctx->awaited[ctx->awaitedCount++] = files != 0;
+	ctx->awaited[ctx->awaitedCount++] = files ? AWAIT_FILES : text ? AWAIT_TEXT : AWAIT_IMAGE;
 
 	CLIPRDR_FORMAT_DATA_REQUEST request = { 0 };
 	request.common.msgType = CB_FORMAT_DATA_REQUEST;
@@ -2401,9 +2501,11 @@ static UINT tx_cliprdr_ServerFormatDataResponse(
 		return CHANNEL_RC_OK;
 
 	BOOL files = FALSE;
+	BOOL image = FALSE;
 	if (ctx->awaitedCount > 0)
 	{
-		files = ctx->awaited[0];
+		files = ctx->awaited[0] == AWAIT_FILES;
+		image = ctx->awaited[0] == AWAIT_IMAGE;
 		ctx->awaitedCount--;
 		memmove(ctx->awaited, ctx->awaited + 1, ctx->awaitedCount * sizeof(ctx->awaited[0]));
 	}
@@ -2419,8 +2521,18 @@ static UINT tx_cliprdr_ServerFormatDataResponse(
 		    cliprdr_parse_file_list(response->requestedFormatData, length, &list, &count) ==
 		        NO_ERROR &&
 		    list && count > 0 && count <= MAX_CLIPBOARD_FILES)
+		{
+			fprintf(stderr, "[%s] clipboard: host offers %u files\n", TAG, count);
+			fflush(stderr);
 			send_remote_files(ctx, list, count);
+		}
 		free(list);
+		return CHANNEL_RC_OK;
+	}
+	if (image)
+	{
+		if (length > 40 && length <= MAX_CLIPBOARD_IMAGE_BYTES && response->requestedFormatData)
+			send_remote_image(ctx, response->requestedFormatData, length);
 		return CHANNEL_RC_OK;
 	}
 	if (length == 0 || length > MAX_CLIPBOARD_BYTES || !response->requestedFormatData)
@@ -2465,6 +2577,21 @@ static UINT tx_cliprdr_ServerFormatDataRequest(CliprdrClientContext* context,
 		                    : CHANNEL_RC_OK;
 		free(list);
 		return rc;
+	}
+
+	if (ctx && request->requestedFormatId == CF_DIB)
+	{
+		pthread_mutex_lock(&ctx->clipboardLock);
+		const BOOL ask = ctx->offeredImage && !ctx->imageAsked;
+		if (ask)
+			ctx->imageAsked = TRUE;
+		pthread_mutex_unlock(&ctx->clipboardLock);
+		/* Answered when the browser has sent it, as IDAT. */
+		if (ask)
+		{
+			wire_send(ctx, "IASK", NULL, 0);
+			return CHANNEL_RC_OK;
+		}
 	}
 
 	WCHAR* wide = NULL;
@@ -3188,6 +3315,10 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 	}
 	else if (memcmp(magic, "FOFR", 4) == 0)
 		offer_files(ctx, payload, length);
+	else if (memcmp(magic, "IOFR", 4) == 0)
+		offer_image(ctx);
+	else if (memcmp(magic, "IDAT", 4) == 0)
+		answer_server_image(ctx, payload, length);
 	else if (memcmp(magic, "FDAT", 4) == 0 && length >= 5)
 		answer_server_piece(ctx, read_u32(payload), payload[4] != 0, payload + 5, length - 5);
 	else if (memcmp(magic, "FGET", 4) == 0 && length >= 24)
@@ -3213,6 +3344,7 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 				 * pinned, and the browser keeps those files. */
 				free(ctx->offeredFiles);
 				ctx->offeredFiles = NULL;
+				ctx->offeredImage = FALSE;
 				pthread_mutex_unlock(&ctx->clipboardLock);
 
 				tx_cliprdr_send_format_list(ctx);
@@ -3577,6 +3709,7 @@ static int run_session(int sock, const char* json)
 	ctx->copyRects = json_bool(json, "copyRects", FALSE);
 	/* Announced only for a browser that can answer: a paste would wait. */
 	ctx->wantFiles = json_bool(json, "fileClipboard", FALSE);
+	ctx->wantImages = json_bool(json, "imageClipboard", FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_ExternalCertificateManagement, TRUE);
 
 	fprintf(stderr, "[%s] connecting to %s:%u as '%s' domain '%s' %ux%u\n", TAG,

@@ -835,3 +835,14 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       gezdirmede sunucu 30,8 güncelleme/sn, tarayıcı 30,0 kare/sn çizdi (rdp.50:
       8), kopyaların hepsi iletildi. Çizim gecikmesi bir oturumda ~60 ms,
       sonrakinde 5-17 ms: hattın hızı oturumdan oturuma değişiyor
+
+## Faz 17 — Oturum rahatlığı (dal `feat/rdp-session-comfort`, 2026-12-31)
+
+- [x] Çözünürlük pencereyi izliyor (`SIZE`, RDP display control). Gerçek xrdp'de
+      14 boyut değişiminin hepsinde ekran piksel piksel aynı; sürükleme tek istek
+- [x] Yol üstünde bulunan hata: sunucu grafik kanalını yeniden açınca köprü
+      kendi işleyicisini kendine zincirleyip sonsuz döngüye giriyordu
+- [x] Sertifika ilk bağlantıda saklanıyor, değişirse parola gitmeden duruyor
+- [x] Kopan oturum kendiliğinden bağlanıyor (`LOST`), reddedilen bağlanmıyor
+- [ ] Gerçek Windows'ta denenmedi; H.264 hostta boyut değişimi yalnız birim
+      testiyle doğrulandı (test tarayıcısında H.264 çözücüsü yok)

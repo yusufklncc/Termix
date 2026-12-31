@@ -419,6 +419,36 @@ function enqueueCopy(payload: ArrayBuffer) {
   );
 }
 
+/**
+ * The desktop has another size now.
+ *
+ * What was on screen is kept until the server has drawn the new one, instead
+ * of a black flash. And the video starts over: the server begins a new stream
+ * for the new size, while a picture of the old one still in the decoder would
+ * be taken for a decoder that invents sizes.
+ */
+function resizeCanvas(width: number, height: number) {
+  if (!canvas) return;
+  const before =
+    ctx && canvas.width > 0 && canvas.height > 0 && decodedCount > 0
+      ? new OffscreenCanvas(canvas.width, canvas.height)
+      : null;
+  before?.getContext("2d")?.drawImage(canvas, 0, 0);
+  canvas.width = width;
+  canvas.height = height;
+  if (before) ctx?.drawImage(before, 0, 0);
+
+  if (decoder && decoder.state === "configured") decoder.reset();
+  configured = false;
+  needsKeyFrame = true;
+  lastKeyChunk = null;
+  pendingChunks.length = 0;
+  pendingRects.length = 0;
+  // It was waiting for a picture of the old size, which is not coming.
+  if (flushTimer !== null) clearTimeout(flushTimer);
+  flushTimer = null;
+}
+
 let statsAt = 0;
 let statsPainted = 0;
 
@@ -618,8 +648,7 @@ self.onmessage = async (event: MessageEvent<InboundMessage>) => {
         canvas &&
         (canvas.width !== message.width || canvas.height !== message.height)
       ) {
-        canvas.width = message.width;
-        canvas.height = message.height;
+        resizeCanvas(message.width, message.height);
       }
       break;
     }

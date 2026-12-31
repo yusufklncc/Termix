@@ -5,6 +5,12 @@ import type {
 } from "@termix-ssh/plugin-sdk/backend";
 import { resolveRdpBridgeOptions } from "./bridge-config.js";
 import { resolveDisplaySize } from "./display-size.js";
+import { FrameTap } from "./frame-tap.js";
+import {
+  acceptedFingerprint,
+  certificateStore,
+  parseCertificateReport,
+} from "./host-certificate.js";
 import { readHostSettings } from "./host-settings.js";
 import {
   startRecording,
@@ -54,8 +60,10 @@ export async function runSession({
   let tunnel: BridgeTunnel | null = null;
   let recorder: RdpRecorder | null = null;
 
-  const fail = (code: number, message: string) => {
+  const fail = (code: number, message: string, lost = false) => {
     try {
+      // Worth another try: the browser keeps at it for a while on its own.
+      if (lost) ws.send(encodeFrame("LOST", Buffer.alloc(0)));
       ws.send(encodeFrame("ERRR", Buffer.from(message, "utf8")));
     } catch {
       // socket already gone
@@ -91,6 +99,21 @@ export async function runSession({
     requestedHeight: url.searchParams.get("height"),
   });
 
+  /*
+   * The certificate this host is known by. Empty on the first visit, and the
+   * bridge then takes what it is shown and says which it was. A viewer who was
+   * told about a changed one and agreed sends its fingerprint: that one is
+   * expected, and no other.
+   */
+  const certificates = certificateStore(ctx, {
+    userId,
+    hostId,
+    address: target.host.ip,
+    port: settings.port,
+  });
+  const agreed = acceptedFingerprint(url.searchParams.get("trustCertificate"));
+  const known = await certificates.expected();
+
   const connectRequest = {
     host: target.host.ip,
     port: settings.port,
@@ -99,6 +122,8 @@ export async function runSession({
     domain: target.auth.fields.domain ?? "",
     width,
     height,
+    certFingerprint: agreed || known,
+    // For a bridge that does not check certificates yet.
     ignoreCert: true,
     printer: settings.printing,
     copyRects: url.searchParams.get("copyRects") === "1",
@@ -128,6 +153,7 @@ export async function runSession({
     fail(
       1011,
       `Failed to reach the host the way it is configured to be reached: ${reason}`,
+      true,
     );
     bridge?.destroy();
     tunnel?.close();
@@ -195,14 +221,32 @@ export async function runSession({
     );
   });
 
+  const tap = new FrameTap({
+    CERT: (payload) => {
+      const report = parseCertificateReport(payload);
+      if (!report?.accepted || report.fingerprint === known) return;
+      ctx.log.info(
+        `Direct RDP host ${hostId} certificate ${known ? "replaced by the viewer" : "remembered"}: ${report.fingerprint}`,
+      );
+      certificates
+        .remember(report.fingerprint, report.subject)
+        .catch((error: unknown) => {
+          ctx.log.warn(
+            `Could not remember the certificate of host ${hostId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+    },
+  });
+
   bridge.on("data", (chunk: Buffer) => {
+    tap.push(chunk);
     recorder?.write(chunk);
     if (ws.readyState === OPEN) ws.send(chunk);
   });
 
   bridge.on("error", (error: Error) => {
     ctx.log.error(`RDP bridge socket error: ${error.message}`);
-    fail(1011, "Failed to reach the RDP bridge");
+    fail(1011, "Failed to reach the RDP bridge", true);
   });
 
   let untrack: (() => void) | null = null;

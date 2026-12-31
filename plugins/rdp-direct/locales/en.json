@@ -26,6 +26,12 @@
     }
   },
   "rdpDirect": {
+    "certificateBefore": "Certificate seen before (SHA-256)",
+    "certificateChanged": "This host's certificate has changed",
+    "certificateChangedHint": "Termix did not connect and sent no password. Windows renews its own certificate about twice a year, and a reinstalled server has a new one. If neither is the case here, someone may be standing between you and the server: check the new fingerprint on the server itself first.",
+    "certificateNow": "Certificate shown now (SHA-256)",
+    "certificateSubject": "Issued to",
+    "certificateTrust": "Trust the new certificate and connect",
     "connecting": "Starting direct RDP session...",
     "connectionFailed": "Direct RDP session failed",
     "dismiss": "Dismiss",
@@ -34,6 +40,8 @@
     "noH264": "This host draws without H.264, which is normal for a server. Text, scrolling and windows are fine this way; video and animation are less smooth. If you need those, \"Prioritize H.264/AVC 444 graphics mode\" on the target turns H.264 on, at the cost of that machine's own CPU.",
     "printed": "{{name}} was printed on the remote desktop.",
     "reconnect": "Reconnect",
+    "reconnecting": "Connection lost. Reconnecting, attempt {{attempt}}...",
+    "stopReconnecting": "Stop trying",
     "save": "Save",
     "serverDecode": "This browser could not decode this host's video, so the session falls back to decoding on the server — it works, but costs far more CPU and bandwidth than the direct path.",
     "shortcutsEscapeNotice": "This browser will not hand over reserved shortcuts such as Ctrl+W and Alt+Tab, even in fullscreen — they still act on the browser. Every other key reaches the remote desktop."

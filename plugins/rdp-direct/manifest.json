@@ -1,7 +1,7 @@
 {
   "id": "rdp-direct",
   "name": "Direct RDP",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "Reach an RDP host without guacd: the server's own H.264 frames are passed to the browser and decoded there.",
   "author": {
     "name": "Yusuf Ihsan Kilinc"
@@ -22,7 +22,8 @@
     "network:serve",
     "ui:surface",
     "network:sockets",
-    "files:own"
+    "files:own",
+    "kv:own"
   ],
   "optionalDependencies": {
     "session-recording": "^1.0.0"

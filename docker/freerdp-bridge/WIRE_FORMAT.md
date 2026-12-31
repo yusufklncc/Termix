@@ -18,25 +18,27 @@ Bütün sayısal alanlar **little-endian**.
 
 ## Köprü → Termix → tarayıcı
 
-| Magic  | Payload                                                      | Açıklama                                    |
-| ------ | ------------------------------------------------------------ | ------------------------------------------- |
-| `HELO` | `u32 width`, `u32 height`                                    | Oturum açıldı, masaüstü boyutu              |
-| `SURF` | `u16 surfaceId`, `u16 width`, `u16 height`, `u8 pixelFormat` | Yüzey oluşturuldu                           |
-| `DELS` | `u16 surfaceId`                                              | Yüzey silindi                               |
-| `SMAP` | `u16 surfaceId`, `u32 originX`, `u32 originY`                | Yüzey çıktıya bağlandı                      |
-| `FBEG` | `u32 frameId`                                                | Kare başlangıcı                             |
-| `FEND` | `u32 frameId`                                                | Kare sonu — tarayıcı burada `FACK` gönderir |
-| `AVCF` | aşağıya bak                                                  | **AVC420 H.264 karesi**                     |
-| `AVCX` | `AVCF` ile aynı                                              | Çözülecek ama **çizilmeyecek** H.264 karesi |
-| `CURS` | aşağıya bak                                                  | İmleç şekli                                 |
-| `CURD` | boş                                                          | Varsayılan imlece dön                       |
-| `CLIP` | UTF-8 metin                                                  | Pano — **çift yönlü**                       |
-| `RECT` | aşağıya bak                                                  | Decode edilmiş ham bölge (H.264 olmayan)    |
-| `RECW` | aşağıya bak                                                  | Aynı bölge, WebP olarak                     |
-| `CPYR` | aşağıya bak                                                  | Ekrandaki pikselleri taşı                   |
-| `WARN` | ASCII kod                                                    | Oturumu öldürmeyen uyarı                    |
-| `ERRR` | UTF-8 metin                                                  | Hata                                        |
-| `BYE ` | `u32 reason`                                                 | Oturum kapandı                              |
+| Magic  | Payload                                                      | Açıklama                                     |
+| ------ | ------------------------------------------------------------ | -------------------------------------------- |
+| `HELO` | `u32 width`, `u32 height`                                    | Oturum açıldı, masaüstü boyutu               |
+| `SURF` | `u16 surfaceId`, `u16 width`, `u16 height`, `u8 pixelFormat` | Yüzey oluşturuldu                            |
+| `DELS` | `u16 surfaceId`                                              | Yüzey silindi                                |
+| `SMAP` | `u16 surfaceId`, `u32 originX`, `u32 originY`                | Yüzey çıktıya bağlandı                       |
+| `FBEG` | `u32 frameId`                                                | Kare başlangıcı                              |
+| `FEND` | `u32 frameId`                                                | Kare sonu — tarayıcı burada `FACK` gönderir  |
+| `AVCF` | aşağıya bak                                                  | **AVC420 H.264 karesi**                      |
+| `AVCX` | `AVCF` ile aynı                                              | Çözülecek ama **çizilmeyecek** H.264 karesi  |
+| `CURS` | aşağıya bak                                                  | İmleç şekli                                  |
+| `CURD` | boş                                                          | Varsayılan imlece dön                        |
+| `CLIP` | UTF-8 metin                                                  | Pano — **çift yönlü**                        |
+| `RECT` | aşağıya bak                                                  | Decode edilmiş ham bölge (H.264 olmayan)     |
+| `RECW` | aşağıya bak                                                  | Aynı bölge, WebP olarak                      |
+| `CPYR` | aşağıya bak                                                  | Ekrandaki pikselleri taşı                    |
+| `WARN` | ASCII kod                                                    | Oturumu öldürmeyen uyarı                     |
+| `CERT` | UTF-8 JSON                                                   | Sunucunun gösterdiği sertifika               |
+| `LOST` | boş                                                          | Ardından gelen `ERRR` yeniden denemeye değer |
+| `ERRR` | UTF-8 metin                                                  | Hata                                         |
+| `BYE ` | `u32 reason`                                                 | Oturum kapandı                               |
 
 ### `AVCF` payload'ı
 
@@ -81,14 +83,15 @@ hızını ve gecikmesini loga yazar (`browser painted … frames/s`).
 
 ## Tarayıcı → Termix → köprü
 
-| Magic  | Payload                       | Açıklama                                                   |
-| ------ | ----------------------------- | ---------------------------------------------------------- |
-| `CONN` | UTF-8 JSON                    | Bağlantı isteği (yalnızca Termix gönderir, tarayıcı değil) |
-| `KEYE` | `u16 flags`, `u16 code`       | Klavye — RDP scan code                                     |
-| `UNIC` | `u16 flags`, `u16 code`       | Unicode klavye olayı                                       |
-| `MOUS` | `u16 flags`, `u16 x`, `u16 y` | Fare                                                       |
-| `EMOU` | `u16 flags`, `u16 x`, `u16 y` | Genişletilmiş fare (yan tuşlar)                            |
-| `FACK` | `u32 frameId`                 | Kare onayı — akış kontrolü                                 |
+| Magic  | Payload                       | Açıklama                                                    |
+| ------ | ----------------------------- | ----------------------------------------------------------- |
+| `CONN` | UTF-8 JSON                    | Bağlantı isteği (yalnızca Termix gönderir, tarayıcı değil)  |
+| `KEYE` | `u16 flags`, `u16 code`       | Klavye — RDP scan code                                      |
+| `UNIC` | `u16 flags`, `u16 code`       | Unicode klavye olayı                                        |
+| `MOUS` | `u16 flags`, `u16 x`, `u16 y` | Fare                                                        |
+| `EMOU` | `u16 flags`, `u16 x`, `u16 y` | Genişletilmiş fare (yan tuşlar)                             |
+| `FACK` | `u32 frameId`                 | Kare onayı — akış kontrolü                                  |
+| `SIZE` | `u16 width`, `u16 height`     | Masaüstü bu boyutta olsun; sunucu kabul ederse `HELO` gelir |
 
 ### `CONN` JSON'u
 
@@ -101,11 +104,19 @@ hızını ve gecikmesini loga yazar (`browser painted … frames/s`).
   "domain": "",
   "width": 1920,
   "height": 1080,
-  "ignoreCert": true,
+  "certFingerprint": "",
   "security": "any",
   "copyRects": true
 }
 ```
+
+`certFingerprint`, bu sunucudan beklenen sertifikanın SHA-256'sıdır (hex). Boşsa
+ilk kez görülüyordur ve kabul edilir. Farklı çıkarsa köprü kimlik bilgilerini
+göndermeden keser. Her iki durumda da `CERT` gelir: `{"fingerprint", "expected",
+"accepted", "subject", "issuer"}`. Parmak izini saklamak Termix'in işidir.
+
+`HELO` oturum sırasında yeniden gelebilir: masaüstünün boyutu değişmiştir. Aynı
+boyutla iki kez gelmesi de olağandır.
 
 `copyRects`, tarayıcının `CPYR` bildiğini söyler. Yoksa köprü onu hiç göndermez:
 çerçeveyi atlayan bir tarayıcı o andan sonra yanlış ekran gösterirdi.

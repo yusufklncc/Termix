@@ -18,7 +18,7 @@ Guacamole.
 | Yüksek kare hızı ve düşük sunucu maliyeti isteniyor         | **Direct**    |
 | Hedef makinede ayar yapma imkânı yok                        | **Guacamole** |
 
-Direct yolda **olanlar:** görüntü, klavye, fare, uzak imleç, sabit çözünürlük,
+Direct yolda **olanlar:** görüntü, klavye, fare, uzak imleç, pencereye uyan çözünürlük,
 pano (metin, çift yönlü), ayrılmış tarayıcı kısayolları (Chromium'da).
 
 Direct yolda **olmayanlar:** ses, dosya aktarımı (RDPDR), yazıcı, RemoteApp,
@@ -142,12 +142,26 @@ Ayrıntı: [`phase3-measurements.md`](phase3-measurements.md).
 Host editörü → **RDP** sekmesi:
 
 - **Render Engine** → `Direct H.264`
-- **Display Settings → Width / Height** — sabit çözünürlük. Boş bırakılırsa
-  sekmenin o anki boyutu kullanılır. Ölçüm alacaksanız sabitleyin: aksi hâlde
-  iki ölçüm farklı çözünürlükte çalışır ve kıyaslanamaz.
 
-Bu alanlar guacd yolunun da kullandığı alanlardır — bir host'un tek
-çözünürlüğü vardır, hangi motorla açılırsa açılsın.
+Çözünürlük ayarı yoktur: masaüstü sekmenin boyutunda açılır ve sekme boyutu
+değişince (bölünmüş ekran, tam ekran, pencere) ~0,4 sn sonra onu izler. Sunucu
+boyut değişimini desteklemiyorsa (Windows 8.1 / Server 2012 R2 öncesi) görüntü
+ölçeklenir.
+
+### Sunucunun sertifikası
+
+İlk bağlantıda sunucunun gösterdiği sertifikanın parmak izi kullanıcı ve host
+başına saklanır. Sonraki bağlantıda başka bir sertifika çıkarsa **parola
+gönderilmeden** durulur; iki parmak izi gösterilir, yenisine güvenmek kullanıcıya
+bırakılır. Windows kendi sertifikasını yaklaşık altı ayda bir yeniler, yani bu
+ekran arada bir beklenir.
+
+### Kopan oturum
+
+Çalışmış bir oturum ağ, köprü ya da Termix yüzünden koparsa sekme kendiliğinden
+yeniden dener (1, 2, 4, 8, 15… sn, yaklaşık iki dakika, 10 deneme). Hiç açılmamış,
+reddedilmiş, sunucunun kapattığı ya da başka bir bağlantının devraldığı oturum
+yeniden denenmez.
 
 ---
 
@@ -191,6 +205,8 @@ docker logs rdp-bridge 2>&1 | grep termix-rdp-bridge | tail -30
 | Siyah ekran                | `caps confirmed: … avc420=no`                     | Capset 8.0'a düşmüş; `BRIDGE_GFX_AVC444` kapatılmış olabilir |
 | Yeşil/bozuk görüntü        | Tarayıcı konsolunda `hardware decoder returned …` | Decoder akışı reddediyor, yazılıma geçilir                   |
 | Yavaş ama doğru görüntü    | `browser cannot decode; decoding on this side`    | Köprüde decode ediliyor                                      |
+| Sertifika değişti ekranı   | `certificate … (CHANGED, refused)`                | Sunucu başka bir sertifika gösteriyor                        |
+| Boyut pencereyi izlemiyor  | `display control: …` satırı yok                   | Sunucu boyut değişimini desteklemiyor                        |
 | Oturum hiç açılmıyor       | `freerdp_connect failed: …`                       | Kimlik, ağ veya sertifika                                    |
 
 Tarayıcı tarafı ölçüm: DevTools konsolunda `painted` ile filtreleyin.

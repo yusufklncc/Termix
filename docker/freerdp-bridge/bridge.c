@@ -44,6 +44,10 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/channels/cliprdr.h>
 #include <freerdp/client/cliprdr.h>
+#include <freerdp/channels/disp.h>
+#include <freerdp/client/disp.h>
+#include <freerdp/crypto/certificate.h>
+#include <freerdp/error.h>
 #include <winpr/string.h>
 #include <freerdp/settings.h>
 #include <winpr/synch.h>
@@ -240,6 +244,19 @@ typedef struct
 	/* Whether this session's host asked for a printer. */
 	BOOL wantPrinter;
 	UINT32 rectsLossy;
+
+	/* The channel that lets the desktop change size mid-session. Usable once
+	 * the server has said what it allows, which it does on its own thread. */
+	pthread_mutex_t dispLock;
+	DispClientContext* disp;
+	BOOL dispReady;
+	UINT32 wantedWidth;
+	UINT32 wantedHeight;
+
+	/* The certificate this host is expected to show, as SHA-256 in hex. Empty
+	 * when nobody has seen one yet. */
+	char certExpected[65];
+	BOOL certRefused;
 
 	/* Clipboard. `outgoing` is what the browser last copied, held until the
 	 * server asks for it -- RDP pushes a format list first and pulls the bytes
@@ -627,7 +644,18 @@ static UINT tx_DeleteSurface(RdpgfxClientContext* gfx, const RDPGFX_DELETE_SURFA
 	{
 		BYTE payload[2];
 		put_u16(payload, pdu->surfaceId);
+		/* Its slot too: every change of size brings a new surface, and a slot
+		 * kept for each would run out and leave the desktop frozen. */
+		paint_lock(ctx, gfx);
+		for (UINT32 i = 0; i < MAX_TRACKED_SURFACES; i++)
+		{
+			if (!ctx->pending[i].used || ctx->pending[i].id != pdu->surfaceId)
+				continue;
+			region16_uninit(&ctx->pending[i].region);
+			ctx->pending[i].used = FALSE;
+		}
 		wire_send(ctx, "DELS", payload, sizeof(payload));
+		paint_unlock(ctx, gfx);
 	}
 	return gdi_DeleteSurfaceFn ? gdi_DeleteSurfaceFn(gfx, pdu) : CHANNEL_RC_OK;
 }
@@ -2066,6 +2094,65 @@ static UINT tx_cliprdr_ServerFormatDataRequest(CliprdrClientContext* context,
 	return rc;
 }
 
+/*
+ * RDP desktop dimensions must be even and within 200..8192; a browser surface
+ * is neither by nature. An odd size is accepted at connect time and then the
+ * server drops the session a couple of seconds later, which surfaces as a
+ * clean EOF on the transport rather than anything that names the real cause.
+ */
+static UINT32 sanitize_dimension(UINT32 value, UINT32 fallback)
+{
+	if (value < 200 || value > 8192)
+		value = fallback;
+	return value & ~1u;
+}
+
+/*
+ * Asks the server for a desktop of the size the browser now has.
+ *
+ * What comes back is an ordinary reset of the graphics, which already reaches
+ * the browser as a new HELO. A server without the channel keeps the size it
+ * has and the browser goes on scaling it, as every session did before.
+ */
+static void send_wanted_size(termixContext* ctx)
+{
+	pthread_mutex_lock(&ctx->dispLock);
+	if (ctx->disp && ctx->dispReady && ctx->wantedWidth && ctx->wantedHeight &&
+	    (ctx->wantedWidth != ctx->desktopWidth || ctx->wantedHeight != ctx->desktopHeight))
+	{
+		DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
+		layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+		layout.Width = ctx->wantedWidth;
+		layout.Height = ctx->wantedHeight;
+		layout.Orientation = ORIENTATION_LANDSCAPE;
+		layout.DesktopScaleFactor = 100;
+		layout.DeviceScaleFactor = 100;
+		const UINT rc = ctx->disp->SendMonitorLayout(ctx->disp, 1, &layout);
+		fprintf(stderr, "[%s] asked for %ux%u (rc=%u)\n", TAG, layout.Width, layout.Height, rc);
+		fflush(stderr);
+	}
+	pthread_mutex_unlock(&ctx->dispLock);
+}
+
+static UINT tx_DisplayControlCaps(DispClientContext* disp, UINT32 maxMonitors, UINT32 factorA,
+                                  UINT32 factorB)
+{
+	termixContext* ctx = g_session;
+	WINPR_UNUSED(disp);
+	fprintf(stderr, "[%s] display control: up to %u monitors, area %ux%u\n", TAG, maxMonitors,
+	        factorA, factorB);
+	fflush(stderr);
+	if (ctx)
+	{
+		pthread_mutex_lock(&ctx->dispLock);
+		ctx->dispReady = TRUE;
+		pthread_mutex_unlock(&ctx->dispLock);
+		/* The window may have changed while the session was still starting. */
+		send_wanted_size(ctx);
+	}
+	return CHANNEL_RC_OK;
+}
+
 static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs* e)
 {
 	if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0)
@@ -2084,6 +2171,19 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 		return;
 	}
 
+	if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+	{
+		DispClientContext* disp = (DispClientContext*)e->pInterface;
+		disp->DisplayControlCaps = tx_DisplayControlCaps;
+		if (g_session)
+		{
+			pthread_mutex_lock(&g_session->dispLock);
+			g_session->disp = disp;
+			pthread_mutex_unlock(&g_session->dispLock);
+		}
+		return;
+	}
+
 	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
 	{
 		/* Let the GDI take the channel first, then take back only what the
@@ -2094,30 +2194,30 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 		if (g_session)
 			g_session->gfx = gfx;
 
-		gdi_ResetGraphicsFn = gfx->ResetGraphics;
-		gdi_CreateSurfaceFn = gfx->CreateSurface;
-		gdi_DeleteSurfaceFn = gfx->DeleteSurface;
-		gdi_MapSurfaceToOutputFn = gfx->MapSurfaceToOutput;
-		gdi_StartFrameFn = gfx->StartFrame;
-		gdi_EndFrameFn = gfx->EndFrame;
-		gdi_SurfaceCommandFn = gfx->SurfaceCommand;
-		gdi_SurfaceToSurfaceFn = gfx->SurfaceToSurface;
-		gdi_UpdateSurfacesFn = gfx->UpdateSurfaces;
-		gdi_CapsConfirmFn = gfx->CapsConfirm;
+		/* A server may close this channel and open it again, which xrdp does for
+		 * every new desktop size. The slots the GDI does not fill still hold our
+		 * own handler then, and one that is its own predecessor never returns. */
+#define TAKE_SLOT(name)                               \
+	do                                                \
+	{                                                 \
+		if (gfx->name != tx_##name)                   \
+			gdi_##name##Fn = gfx->name;               \
+		gfx->name = tx_##name;                        \
+	} while (0)
 
-		gfx->CapsConfirm = tx_CapsConfirm;
-		gfx->ResetGraphics = tx_ResetGraphics;
-		gfx->CreateSurface = tx_CreateSurface;
-		gfx->DeleteSurface = tx_DeleteSurface;
-		gfx->MapSurfaceToOutput = tx_MapSurfaceToOutput;
-		gfx->StartFrame = tx_StartFrame;
-		gfx->EndFrame = tx_EndFrame;
-
+		TAKE_SLOT(CapsConfirm);
+		TAKE_SLOT(ResetGraphics);
+		TAKE_SLOT(CreateSurface);
+		TAKE_SLOT(DeleteSurface);
+		TAKE_SLOT(MapSurfaceToOutput);
+		TAKE_SLOT(StartFrame);
+		TAKE_SLOT(EndFrame);
 		/* DeactivateClientDecoding leaves this null, which is why the frames
 		 * can be taken without the library ever decoding one. */
-		gfx->SurfaceCommand = tx_SurfaceCommand;
-		gfx->SurfaceToSurface = tx_SurfaceToSurface;
-		gfx->UpdateSurfaces = tx_UpdateSurfaces;
+		TAKE_SLOT(SurfaceCommand);
+		TAKE_SLOT(SurfaceToSurface);
+		TAKE_SLOT(UpdateSurfaces);
+#undef TAKE_SLOT
 
 		fprintf(stderr, "[%s] graphics pipeline attached (gdi bookkeeping + avc420 passthrough)\n",
 		        TAG);
@@ -2134,6 +2234,17 @@ static void tx_OnChannelDisconnected(void* context, const ChannelDisconnectedEve
 		pthread_mutex_lock(&g_session->paintLock);
 		g_session->gfx = NULL;
 		pthread_mutex_unlock(&g_session->paintLock);
+	}
+	if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
+	{
+		if (g_session)
+		{
+			pthread_mutex_lock(&g_session->dispLock);
+			g_session->disp = NULL;
+			g_session->dispReady = FALSE;
+			pthread_mutex_unlock(&g_session->dispLock);
+		}
+		return;
 	}
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
@@ -2178,6 +2289,9 @@ static BOOL tx_pre_connect(freerdp* instance)
 		return FALSE;
 
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32))
+		return FALSE;
+
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE))
 		return FALSE;
 
 	/* Text clipboard. Files and images need CLIPRDR's file contents protocol,
@@ -2634,6 +2748,14 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 		sent = freerdp_input_send_extended_mouse_event(input, read_u16(payload),
 		                                               read_u16(payload + 2), read_u16(payload + 4));
 	}
+	else if (memcmp(magic, "SIZE", 4) == 0 && length >= 4)
+	{
+		pthread_mutex_lock(&ctx->dispLock);
+		ctx->wantedWidth = sanitize_dimension(read_u16(payload), 0);
+		ctx->wantedHeight = sanitize_dimension(read_u16(payload + 2), 0);
+		pthread_mutex_unlock(&ctx->dispLock);
+		send_wanted_size(ctx);
+	}
 	else if (memcmp(magic, "NOAV", 4) == 0)
 	{
 		/* The browser cannot decode this stream. The GDI can -- it is already
@@ -2741,16 +2863,93 @@ done:
 /* client boilerplate                                                  */
 /* ------------------------------------------------------------------ */
 
+/* Text from outside this process, made safe to stand inside a JSON string. */
+static void json_escape(const char* text, char* out, size_t room)
+{
+	size_t used = 0;
+	for (const BYTE* c = (const BYTE*)(text ? text : ""); *c && used + 7 < room; c++)
+	{
+		if (*c == '"' || *c == '\\')
+		{
+			out[used++] = '\\';
+			out[used++] = (char)*c;
+		}
+		else if (*c < 0x20)
+			used += (size_t)snprintf(out + used, room - used, "\\u%04x", *c);
+		else
+			out[used++] = (char)*c;
+	}
+	out[used] = '\0';
+}
+
+/*
+ * The host's certificate, checked against the one seen before.
+ *
+ * Windows signs its own, so there is no authority to ask: what can be known is
+ * whether it is still the same machine. The first one is taken and reported,
+ * and Termix remembers it; after that a different one ends the connection
+ * here, which is before any password has been sent.
+ */
+static int tx_verify_certificate(freerdp* instance, const BYTE* data, size_t length,
+                                 const char* hostname, UINT16 port, DWORD flags)
+{
+	termixContext* ctx = (termixContext*)instance->context;
+	WINPR_UNUSED(hostname);
+	WINPR_UNUSED(port);
+	WINPR_UNUSED(flags);
+
+	char* pem = (char*)calloc(1, length + 1);
+	if (!pem)
+		return 0;
+	memcpy(pem, data, length);
+	rdpCertificate* certificate = freerdp_certificate_new_from_pem(pem);
+	free(pem);
+	if (!certificate)
+		return 0;
+
+	char* fingerprint = freerdp_certificate_get_fingerprint_by_hash_ex(certificate, "sha256", FALSE);
+	char* subject = freerdp_certificate_get_subject(certificate);
+	char* issuer = freerdp_certificate_get_issuer(certificate);
+	freerdp_certificate_free(certificate);
+	const BOOL accepted =
+	    fingerprint && strlen(fingerprint) == 64 &&
+	    (!ctx->certExpected[0] || _stricmp(fingerprint, ctx->certExpected) == 0);
+
+	char safeSubject[600];
+	char safeIssuer[600];
+	json_escape(subject, safeSubject, sizeof(safeSubject));
+	json_escape(issuer, safeIssuer, sizeof(safeIssuer));
+	char report[1600];
+	const int size = snprintf(report, sizeof(report),
+	                          "{\"fingerprint\":\"%s\",\"expected\":\"%s\",\"accepted\":%s,"
+	                          "\"subject\":\"%s\",\"issuer\":\"%s\"}",
+	                          fingerprint ? fingerprint : "", ctx->certExpected,
+	                          accepted ? "true" : "false", safeSubject, safeIssuer);
+	if (size > 0 && (size_t)size < sizeof(report))
+		wire_send(ctx, "CERT", report, (UINT32)size);
+	fprintf(stderr, "[%s] certificate %s (%s)\n", TAG, fingerprint ? fingerprint : "unreadable",
+	        accepted ? (ctx->certExpected[0] ? "as expected" : "first seen") : "CHANGED, refused");
+	fflush(stderr);
+
+	free(fingerprint);
+	free(subject);
+	free(issuer);
+	ctx->certRefused = !accepted;
+	return accepted ? 1 : 0;
+}
+
 static BOOL tx_client_new(freerdp* instance, rdpContext* context)
 {
 	termixContext* ctx = (termixContext*)context;
 	instance->PreConnect = tx_pre_connect;
 	instance->PostConnect = tx_post_connect;
 	instance->PostDisconnect = tx_post_disconnect;
+	instance->VerifyX509Certificate = tx_verify_certificate;
 	pthread_mutex_init(&ctx->writeLock, NULL);
 	pthread_mutex_init(&ctx->clipboardLock, NULL);
 	pthread_mutex_init(&ctx->paintLock, NULL);
 	pthread_mutex_init(&ctx->marksLock, NULL);
+	pthread_mutex_init(&ctx->dispLock, NULL);
 	return TRUE;
 }
 
@@ -2763,6 +2962,7 @@ static void tx_client_free(freerdp* instance, rdpContext* context)
 	pthread_mutex_destroy(&ctx->clipboardLock);
 	pthread_mutex_destroy(&ctx->paintLock);
 	pthread_mutex_destroy(&ctx->marksLock);
+	pthread_mutex_destroy(&ctx->dispLock);
 	free(ctx->shadow);
 	free(ctx->scratch);
 	free(ctx->outgoingClipboard);
@@ -2847,16 +3047,36 @@ static BOOL json_bool(const char* json, const char* key, BOOL fallback)
 }
 
 /*
- * RDP desktop dimensions must be even and within 200..8192; a browser surface
- * is neither by nature. An odd size is accepted at connect time and then the
- * server drops the session a couple of seconds later, which surfaces as a
- * clean EOF on the transport rather than anything that names the real cause.
+ * Whether trying again could help.
+ *
+ * Only a connection that broke, or a host that cannot be reached at the
+ * moment. Never a refusal: repeating a wrong password locks the account, and
+ * coming back after someone else took the session over would take it from
+ * them, and they from us, for ever.
  */
-static UINT32 sanitize_dimension(UINT32 value, UINT32 fallback)
+static BOOL worth_retrying(rdpContext* context, BOOL wasConnected)
 {
-	if (value < 200 || value > 8192)
-		value = fallback;
-	return value & ~1u;
+	termixContext* ctx = (termixContext*)context;
+	if (ctx->certRefused)
+		return FALSE;
+
+	if (wasConnected)
+	{
+		/* What the server gave as its reason, when it gave one. */
+		const UINT32 info = freerdp_error_info(context->instance);
+		return info == ERRINFO_SUCCESS || info == ERRINFO_NONE;
+	}
+
+	switch (freerdp_get_last_error(context))
+	{
+		case FREERDP_ERROR_CONNECT_FAILED:
+		case FREERDP_ERROR_CONNECT_TRANSPORT_FAILED:
+		case FREERDP_ERROR_DNS_ERROR:
+		case FREERDP_ERROR_DNS_NAME_NOT_FOUND:
+			return TRUE;
+		default:
+			return FALSE;
+	}
 }
 
 static int run_session(int sock, const char* json)
@@ -2930,7 +3150,7 @@ static int run_session(int sock, const char* json)
 	freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight,
 	                            sanitize_dimension(json_number(json, "height", 1080), 1080));
 
-	const BOOL ignoreCert = json_bool(json, "ignoreCert", TRUE);
+	json_string(json, "certFingerprint", ctx->certExpected, sizeof(ctx->certExpected));
 
 	/* Which host wants a printer is a property of the host, not of the
 	 * container. BRIDGE_PRINTER is still honoured as a deployment-wide
@@ -2939,8 +3159,7 @@ static int run_session(int sock, const char* json)
 	ctx->wantPrinter = json_bool(json, "printer", FALSE);
 	/* A browser that does not know CPYR would skip it and be wrong for good. */
 	ctx->copyRects = json_bool(json, "copyRects", FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, ignoreCert);
-	freerdp_settings_set_bool(settings, FreeRDP_AutoAcceptCertificate, ignoreCert);
+	freerdp_settings_set_bool(settings, FreeRDP_ExternalCertificateManagement, TRUE);
 
 	fprintf(stderr, "[%s] connecting to %s:%u as '%s' domain '%s' %ux%u\n", TAG,
 	        freerdp_settings_get_string(settings, FreeRDP_ServerHostname),
@@ -2967,6 +3186,8 @@ static int run_session(int sock, const char* json)
 		               code);
 		fprintf(stderr, "[%s] %s\n", TAG, message);
 		fflush(stderr);
+		if (worth_retrying(context, FALSE))
+			wire_send(ctx, "LOST", NULL, 0);
 		wire_error(ctx, message);
 		rc = 1;
 		goto cleanup;
@@ -3120,8 +3341,12 @@ static int run_session(int sock, const char* json)
 		}
 	}
 
-	fprintf(stderr, "[%s] session loop ended: %s\n", TAG, reason);
+	const BOOL lost = worth_retrying(context, TRUE);
+	fprintf(stderr, "[%s] session loop ended: %s (server said 0x%08X%s)\n", TAG, reason,
+	        freerdp_error_info(context->instance), lost ? ", worth retrying" : "");
 	fflush(stderr);
+	if (lost)
+		wire_send(ctx, "LOST", NULL, 0);
 	wire_error(ctx, reason);
 
 	freerdp_disconnect(context->instance);

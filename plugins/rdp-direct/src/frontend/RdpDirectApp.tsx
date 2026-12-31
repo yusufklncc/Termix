@@ -47,6 +47,50 @@ function Connecting({ message }: { message: string }) {
   );
 }
 
+/**
+ * The host is not the one it was last time.
+ *
+ * Nothing has been sent to it yet, the password included. The usual reason is
+ * harmless -- Windows renews its own certificate, a server was reinstalled --
+ * and the other one is someone standing in between, so the viewer decides.
+ */
+function CertificateChanged({
+  change,
+  onTrust,
+}: {
+  change: CertificateChange;
+  onTrust: () => void;
+}) {
+  const { t } = useTranslation();
+  const rows = [
+    [t("rdpDirect.certificateBefore"), change.expected],
+    [t("rdpDirect.certificateNow"), change.fingerprint],
+    [t("rdpDirect.certificateSubject"), change.subject],
+  ];
+  return (
+    <div className="flex max-w-xl flex-col items-center gap-4 px-4 text-center">
+      <AlertCircle className="size-10 text-destructive" />
+      <p className="text-sm font-semibold text-foreground">
+        {t("rdpDirect.certificateChanged")}
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {t("rdpDirect.certificateChangedHint")}
+      </p>
+      <dl className="w-full space-y-2 text-left text-xs">
+        {rows.map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="font-mono break-all text-foreground">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <Button variant="outline" size="sm" onClick={onTrust}>
+        {t("rdpDirect.certificateTrust")}
+      </Button>
+    </div>
+  );
+}
+
 /*
  * Hosts without H.264 are the ordinary case for a server, and the setting that
  * changes it is not the viewer's to make on most of them. So the notice about
@@ -97,9 +141,15 @@ function saveDocument(document_: PrintedDocument) {
 }
 import {
   connectRdpDirect,
+  type CertificateChange,
   type RdpDirectHandle,
   type RdpDirectState,
 } from "./rdp-direct-client.js";
+import {
+  nextRetryDelay,
+  shouldRetry,
+  STABLE_AFTER_MS,
+} from "./reconnect-policy.js";
 
 interface RdpDirectAppProps {
   hostId?: string;
@@ -139,6 +189,15 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
     const [shortcutsEscape, setShortcutsEscape] = useState(false);
     const [noticeCode, setNoticeCode] = useState<string | null>(null);
     const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+    /* The connection broke and is being tried again; which try this is. */
+    const [retrying, setRetrying] = useState<number | null>(null);
+    const [certificate, setCertificate] = useState<CertificateChange | null>(
+      null,
+    );
+    const trustRef = useRef<string | undefined>(undefined);
+    const hadSessionRef = useRef(false);
+    const triesRef = useRef(0);
+    const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     /* Documents the remote desktop printed, waiting to be saved. Kept until
        the viewer acts on them: a print that scrolls away unnoticed is a print
        that was lost, and they cannot be asked for again. */
@@ -162,6 +221,15 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
       getWsTargetRef.current = getWsTarget;
     }, [getWsTarget]);
 
+    // Another host is another session: nothing of the last one carries over.
+    useEffect(() => {
+      hadSessionRef.current = false;
+      triesRef.current = 0;
+      trustRef.current = undefined;
+      setRetrying(null);
+      setCertificate(null);
+    }, [numericHostId]);
+
     useEffect(() => {
       const surface = surfaceRef.current;
       if (!surface || !Number.isInteger(numericHostId)) return;
@@ -176,8 +244,12 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
 
       let cancelled = false;
       let opened: RdpDirectHandle | null = null;
+      let stableTimer: ReturnType<typeof setTimeout> | null = null;
       const teardown = () => {
         cancelled = true;
+        if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+        if (stableTimer !== null) clearTimeout(stableTimer);
         try {
           opened?.close();
         } catch {
@@ -187,10 +259,34 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
         sessionRef.current = null;
       };
 
+      /* Whether the session is being tried again rather than over. */
+      const tryAgain = (lost: boolean): boolean => {
+        const tries = triesRef.current;
+        if (
+          !shouldRetry({
+            lost,
+            hadSession: hadSessionRef.current,
+            attempt: tries,
+          })
+        )
+          return false;
+        triesRef.current = tries + 1;
+        setRetrying(tries + 1);
+        setState("connecting");
+        retryTimerRef.current = setTimeout(
+          () => setAttempt((a) => a + 1),
+          nextRetryDelay(tries) ?? 0,
+        );
+        return true;
+      };
+
       void (async () => {
         const wsTarget = await getWsTargetRef.current().catch(() => null);
         if (cancelled) return;
         if (!wsTarget) {
+          // Termix itself restarting is one of the ways a session breaks.
+          if (tryAgain(true)) return;
+          setRetrying(null);
           setState("failed");
           setDetail("No route to the Direct RDP session");
           return;
@@ -205,7 +301,20 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
             hostId: numericHostId,
             surface,
             wsTarget,
-            onState: (next, message) => {
+            trustCertificate: trustRef.current,
+            onCertificateChanged: setCertificate,
+            onState: (next, message, lost = false) => {
+              if (next === "connected") {
+                hadSessionRef.current = true;
+                setRetrying(null);
+                stableTimer ??= setTimeout(() => {
+                  triesRef.current = 0;
+                }, STABLE_AFTER_MS);
+              }
+              const ended = next === "failed" || next === "closed";
+              if (ended && stableTimer !== null) clearTimeout(stableTimer);
+              if (ended && tryAgain(lost)) return;
+              if (ended) setRetrying(null);
               setState(next);
               if (message) setDetail(message);
             },
@@ -257,19 +366,45 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
 
         opened = session;
         sessionRef.current = session;
-        surface.focus();
+        // A session coming back on its own must not take the keyboard from
+        // whatever the viewer went on with, such as a terminal beside it.
+        const focused = document.activeElement;
+        if (
+          triesRef.current === 0 ||
+          !focused ||
+          focused === document.body ||
+          surface.contains(focused)
+        )
+          surface.focus();
       })();
 
       return teardown;
     }, [numericHostId, attempt]);
 
-    const reconnect = useCallback(() => setAttempt((a) => a + 1), []);
+    const reconnect = useCallback(() => {
+      triesRef.current = 0;
+      setCertificate(null);
+      setAttempt((a) => a + 1);
+    }, []);
+
+    const trustNewCertificate = useCallback(() => {
+      if (!certificate) return;
+      trustRef.current = certificate.fingerprint;
+      reconnect();
+    }, [certificate, reconnect]);
+
+    const stopRetrying = useCallback(() => {
+      sessionRef.current?.close();
+      sessionRef.current = null;
+      setRetrying(null);
+      setState("closed");
+      if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }, []);
 
     useImperativeHandle(ref, () => ({
       disconnect: () => {
-        sessionRef.current?.close();
-        sessionRef.current = null;
-        setState("closed");
+        stopRetrying();
       },
       isConnected: () => state === "connected",
       reconnect,
@@ -354,7 +489,12 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
 
         {state !== "connected" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-background">
-            {failed ? (
+            {failed && certificate ? (
+              <CertificateChanged
+                change={certificate}
+                onTrust={trustNewCertificate}
+              />
+            ) : failed ? (
               <>
                 <AlertCircle
                   className="size-10"
@@ -377,7 +517,20 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
                 </Button>
               </>
             ) : (
-              <Connecting message={t("rdpDirect.connecting")} />
+              <>
+                <Connecting
+                  message={
+                    retrying === null
+                      ? t("rdpDirect.connecting")
+                      : t("rdpDirect.reconnecting", { attempt: retrying })
+                  }
+                />
+                {retrying !== null && (
+                  <Button variant="outline" size="sm" onClick={stopRetrying}>
+                    {t("rdpDirect.stopReconnecting")}
+                  </Button>
+                )}
+              </>
             )}
           </div>
         )}

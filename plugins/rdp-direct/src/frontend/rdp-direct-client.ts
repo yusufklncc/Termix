@@ -53,7 +53,15 @@ export interface RdpDirectOptions {
    * this file never has to work out an address or pass a token in a query.
    */
   wsTarget: { url: string; protocols?: string[] };
-  onState(state: RdpDirectState, detail?: string): void;
+  /**
+   * `lost` marks an end that trying again may undo: a connection that broke or
+   * a host out of reach for now, as opposed to one that said no.
+   */
+  onState(state: RdpDirectState, detail?: string, lost?: boolean): void;
+  /** The host showed another certificate than before and was not connected to. */
+  onCertificateChanged?(change: CertificateChange): void;
+  /** A changed certificate the viewer has agreed to, as its fingerprint. */
+  trustCertificate?: string;
   onResize?(width: number, height: number): void;
   /**
    * Painted frame rate, sampled roughly every five seconds. The bridge reports
@@ -77,6 +85,18 @@ export interface RdpDirectOptions {
   onPrinted?(document: PrintedDocument): void;
 }
 
+export interface CertificateChange {
+  fingerprint: string;
+  expected: string;
+  subject: string;
+  issuer: string;
+}
+
+/* How long the window has to keep still before the desktop follows it. A
+ * splitter being dragged would otherwise ask for a new desktop at every step. */
+const RESIZE_SETTLE_MS = 350;
+const MIN_DESKTOP_EDGE = 200;
+
 export interface RdpDirectHandle {
   close(): void;
 }
@@ -95,18 +115,52 @@ function isFirefoxBrowser(userAgent = navigator.userAgent): boolean {
   return /(?:Firefox|FxiOS)\//.test(userAgent);
 }
 
+/** Only a refusal is news: an accepted certificate is remembered, not shown. */
+function readCertificateChange(payload: Uint8Array): CertificateChange | null {
+  try {
+    const report = JSON.parse(new TextDecoder().decode(payload)) as Record<
+      string,
+      unknown
+    >;
+    if (report.accepted !== false || !report.expected) return null;
+    return {
+      fingerprint: String(report.fingerprint ?? ""),
+      expected: String(report.expected),
+      subject: String(report.subject ?? ""),
+      issuer: String(report.issuer ?? ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function connectRdpDirect({
   hostId,
   surface,
   wsTarget,
-  onState,
+  onState: onStateChange,
+  onCertificateChanged,
+  trustCertificate,
   onResize,
   onStats,
   onKeyboardLock,
   onNotice,
   onPrinted,
 }: RdpDirectOptions): RdpDirectHandle {
+  // Whatever ends the session first is the reason; what follows from it (the
+  // bridge saying goodbye, the socket closing) must not replace it.
+  let ended = false;
+  let lost = false;
+  const onState = (state: RdpDirectState, detail?: string) => {
+    if (closed || ended) return;
+    if (state === "failed" || state === "closed") ended = true;
+    onStateChange(state, detail, lost);
+  };
+  let closed = false;
+
   const url = new URL(wsTarget.url);
+  if (trustCertificate)
+    url.searchParams.set("trustCertificate", trustCertificate);
   url.searchParams.set("hostId", String(hostId));
 
   const rect = surface.getBoundingClientRect();
@@ -179,10 +233,6 @@ export function connectRdpDirect({
   socket.binaryType = "arraybuffer";
 
   const reader = new RdpFrameReader();
-  let closed = false;
-  // Set once the bridge has said why it failed. The socket closes right after
-  // that, and its generic "websocket closed" must not replace the reason.
-  let failed = false;
   let remote = { width: 0, height: 0 };
 
   const send = (magic: string, payload: Uint8Array) => {
@@ -356,6 +406,38 @@ export function connectRdpDirect({
   surface.addEventListener("blur", releaseAll);
   window.addEventListener("blur", releaseAll);
 
+  /* ---- size ---- */
+
+  // The desktop follows the window. Scaling a picture of the old size is what
+  // made text blurred after the tab was split or the browser resized.
+  let asked = {
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  };
+  let settle: ReturnType<typeof setTimeout> | null = null;
+  const followSize = () => {
+    settle = null;
+    const box = surface.getBoundingClientRect();
+    const width = Math.round(box.width);
+    const height = Math.round(box.height);
+    // A tab that is not shown has no size, and keeps the desktop it had.
+    if (width < MIN_DESKTOP_EDGE || height < MIN_DESKTOP_EDGE) return;
+    if (width === asked.width && height === asked.height) return;
+    // Asked again once there is a session to ask.
+    if (!remote.width) return;
+    asked = { width, height };
+    send("SIZE", u16(width, height));
+  };
+  const scheduleFollow = () => {
+    if (settle !== null) clearTimeout(settle);
+    settle = setTimeout(followSize, RESIZE_SETTLE_MS);
+  };
+  const sizeObserver =
+    typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(scheduleFollow);
+  sizeObserver?.observe(surface);
+
   /* ---- transport ---- */
 
   socket.addEventListener("open", () => onState("connecting"));
@@ -368,8 +450,11 @@ export function connectRdpDirect({
       if (renderer.handle(frame)) {
         if (frame.magic === "HELO") {
           const size = readHelo(frame.payload);
+          const first = !remote.width;
           if (size) remote = size;
           onState("connected");
+          // The window may have changed while the session was starting.
+          if (first) scheduleFollow();
         }
         continue;
       }
@@ -387,8 +472,19 @@ export function connectRdpDirect({
           break;
         }
 
+        // Comes ahead of the error it is about.
+        case "LOST": {
+          lost = true;
+          break;
+        }
+
+        case "CERT": {
+          const change = readCertificateChange(frame.payload);
+          if (change) onCertificateChanged?.(change);
+          break;
+        }
+
         case "ERRR": {
-          failed = true;
           onState("failed", new TextDecoder().decode(frame.payload));
           break;
         }
@@ -407,21 +503,23 @@ export function connectRdpDirect({
   socket.addEventListener("close", (event) => {
     // A bare "closed" tells nobody anything; the close code and reason are the
     // only clue when the session ends without an error frame.
-    if (!closed && !failed) {
-      onState(
-        "closed",
-        `websocket closed (${event.code}${event.reason ? `: ${event.reason}` : ""})`,
-      );
-    }
+    // Without a word from the bridge it is Termix that went away, or the
+    // network to it.
+    if (event.code === 1006 || event.code === 1001 || event.code === 1012)
+      lost = true;
+    onState(
+      "closed",
+      `websocket closed (${event.code}${event.reason ? `: ${event.reason}` : ""})`,
+    );
   });
 
-  socket.addEventListener("error", () => {
-    if (!closed) onState("failed", "websocket error");
-  });
+  // An error event says nothing, and a close always follows and does.
 
   return {
     close() {
       closed = true;
+      sizeObserver?.disconnect();
+      if (settle !== null) clearTimeout(settle);
       releaseAll();
       surface.removeEventListener("pointermove", onPointerMove);
       surface.removeEventListener("pointerdown", onPointerDown);

@@ -865,3 +865,13 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
       masaüstünde resim ve dosya iki yönde doğru. xrdp klasör desteklemiyor
 - [x] Gerçek Windows: kullanıcı dosya kopyalamanın çalıştığını doğruladı (`rdp.53`)
 - [ ] Mac'te gerçek kullanım denenmedi
+
+## Faz 19 — Kayıtlar kayboluyordu (dal `fix/recording-lost-when-idle`, 2026-12-31)
+
+- [x] Terminalde ~10 dk yazılmayınca çekirdek kayıt eklentisini "boşta" sayıp
+      durduruyor, oturumun kalanı ve bitişi kayboluyordu. Kayıt açıkken eklenti
+      artık ayakta kalıyor (`keepAwake`). testlab'da üretildi ve düzeldi
+- [ ] Canlıda 1-27 Aralık arası 24 kaydın hiçbirinin dosyası yok; düzgün biten
+      11 sn'lik kaydın da. Boşta durma bunu tek başına açıklamıyor. O tarihte
+      26.11.3 çalışıyordu, 26.12.2'de dosya oluşuyor. Yayından sonra canlıda bak
+- [ ] SSH hostlarının 46'sından 29'unun anahtarı kayıtlı değil → metrik yok

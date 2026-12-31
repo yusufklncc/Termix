@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PluginContext } from "@termix-ssh/plugin-sdk/backend";
+import { createAwakeKeeper } from "./awake.js";
 import type { SessionRecordingRepository } from "./repository.js";
 import { adoptRecordingFile, copyRecordingFrom } from "./files.js";
 import { fileHeader, newRecordingKey, sealFile, sealFrame } from "./crypto.js";
@@ -94,6 +95,7 @@ export function createRecordingsWriter(
   repository: SessionRecordingRepository,
   rules: RuleEngine,
 ): RecordingsWriterV1 {
+  const keepAwake = createAwakeKeeper(ctx);
   const forced = (hostId: number) => isForced(ctx, hostId);
   const enabledFor = async (hostId: number) =>
     (await forced(hostId)) ||
@@ -134,9 +136,11 @@ export function createRecordingsWriter(
         username,
       });
 
+      const awake = keepAwake();
       return {
         async append(chunk: string) {
           if (discarded) return;
+          awake.touch();
           const plain = Buffer.from(chunk, "utf8");
           hash.update(plain);
           scanner?.scan(chunk);
@@ -165,10 +169,12 @@ export function createRecordingsWriter(
             sha256: hash.copy().digest("hex"),
             ...(scanner?.flagsJson() ? { flags: scanner.flagsJson() } : {}),
           });
+          awake.closed();
         },
 
         discard() {
           discarded = true;
+          awake.discarded();
           void repository.deleteById(row.id).catch(() => {});
           if (wroteFirst) void fs.unlink(filePath).catch(() => {});
         },

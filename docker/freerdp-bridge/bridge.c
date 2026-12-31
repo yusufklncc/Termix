@@ -2136,7 +2136,7 @@ static void request_remote_piece(termixContext* ctx, const BYTE* payload)
 	/* Without a pin there is only the newest list, and an older index would
 	 * name another file. */
 	const BOOL gone = !ctx->serverLocks && listId != ctx->remoteListId;
-	if (gone || !ctx->cliprdr || !ctx->cliprdr->ClientFileContentsRequest ||
+	if (!ctx->wantFiles || gone || !ctx->cliprdr || !ctx->cliprdr->ClientFileContentsRequest ||
 	    ctx->cliprdr->ClientFileContentsRequest(ctx->cliprdr, &request) != CHANNEL_RC_OK)
 	{
 		BYTE refused[5] = { 0 };

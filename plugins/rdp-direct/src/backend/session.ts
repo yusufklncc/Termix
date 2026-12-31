@@ -222,8 +222,17 @@ export async function runSession({
     );
   });
 
+  // A session that ends says so. A bridge that is restarted does not: its
+  // connection just closes, and that is a break rather than an end.
+  let saidGoodbye = false;
+  const goodbye = () => {
+    saidGoodbye = true;
+  };
+
   const tap = new FrameTap(
     {
+      ERRR: goodbye,
+      "BYE ": goodbye,
       CERT: (payload) => {
         const report = parseCertificateReport(payload);
         if (!report?.accepted || report.fingerprint === known) return;
@@ -273,7 +282,9 @@ export async function runSession({
 
   bridge.on("close", () => {
     teardown();
-    if (ws.readyState === OPEN) ws.close(1000, "Session ended");
+    if (ws.readyState !== OPEN) return;
+    if (saidGoodbye) ws.close(1000, "Session ended");
+    else fail(1011, "The connection to the RDP bridge was lost", true);
   });
 
   ws.on("message", (raw: unknown) => {

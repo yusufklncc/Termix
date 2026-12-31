@@ -12,17 +12,18 @@ Guacamole.
 
 ## Hangi yolu seçmeli
 
-| Durum                                                       | Yol           |
-| ----------------------------------------------------------- | ------------- |
-| Pano, ses, dosya aktarımı, oturum kaydı/paylaşımı gerekiyor | **Guacamole** |
-| Yüksek kare hızı ve düşük sunucu maliyeti isteniyor         | **Direct**    |
-| Hedef makinede ayar yapma imkânı yok                        | **Guacamole** |
+| Durum                                                 | Yol           |
+| ----------------------------------------------------- | ------------- |
+| Oturum paylaşımı, sürücü bağlama, RemoteApp gerekiyor | **Guacamole** |
+| Yüksek kare hızı ve düşük sunucu maliyeti isteniyor   | **Direct**    |
+| Hedef makinede ayar yapma imkânı yok                  | **Guacamole** |
 
 Direct yolda **olanlar:** görüntü, klavye, fare, uzak imleç, pencereye uyan çözünürlük,
-pano (metin, çift yönlü), ayrılmış tarayıcı kısayolları (Chromium'da).
+pano (metin ve dosya, çift yönlü), ses, yazdırma (host ayarı), oturum kaydı,
+ayrılmış tarayıcı kısayolları (Chromium'da).
 
-Direct yolda **olmayanlar:** ses, dosya aktarımı (RDPDR), yazıcı, RemoteApp,
-çoklu monitör, oturum kaydı, oturum paylaşımı. Ayrıntı ve
+Direct yolda **olmayanlar:** sürücü bağlama (RDPDR), panoda resim, RemoteApp,
+çoklu monitör, oturum paylaşımı. Ayrıntı ve
 gerekçeler: [`phase3-direct-rdp-gaps.md`](phase3-direct-rdp-gaps.md).
 
 ---
@@ -188,6 +189,22 @@ sırayla:
 
 Her adım bir öncekinin başarısızlığı ölçüldükten sonra devreye girer; çalışan
 bir oturumda hiçbiri çalışmaz. Üçüncü adım bildirimle duyurulur.
+
+---
+
+### Dosya kopyala-yapıştır
+
+- **Buradan oraya:** dosyayı sekmenin üstüne sürükleyip bırakın ya da kopyalayıp
+  uzak masaüstünde bir klasördeyken `Ctrl+V` yapın. Bırakılan dosya da orada
+  `Ctrl+V` ile yapışır. Klasör ve 2 GB üstü dosya olmaz.
+- **Oradan buraya:** uzakta `Ctrl+C` yapınca sekmede "Save" çıkar. Bir sayfa
+  yerel panoya dosya koyamaz, bu yüzden dosya tarayıcının indirmelerine gider;
+  birden çok dosya ya da klasör tek `.zip` olur.
+- Mac'te kopyalanmış dosya `Ctrl+V` ile gelmez (tarayıcı orada `Cmd+V` bekler);
+  sürükleyip bırakmak çalışır.
+- Host başına kapatılabilir: **Copy and paste files**. Sunucu ilkesi pano
+  yönlendirmeyi kapatıyorsa zaten çalışmaz.
+- İçerik oturum kaydına girmez.
 
 ---
 

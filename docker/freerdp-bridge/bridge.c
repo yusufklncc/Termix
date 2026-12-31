@@ -62,6 +62,15 @@
  * it would make the printer's problem the bridge's memory. */
 #define MAX_PRINT_JOB_BYTES (256u * 1024u * 1024u)
 
+#define MAX_CLIPBOARD_BYTES (2u * 1024u * 1024u)
+/* Files offered or listed at once; the name is a fixed 260 characters each. */
+#define MAX_CLIPBOARD_FILES 1000u
+#define MAX_PINNED_OFFERS 16u
+#define MAX_AWAITED 8u
+/* Our id for the format; what counts is the name announced with it. */
+#define FILE_LIST_FORMAT_ID 0xC0A1u
+#define FILE_LIST_FORMAT_NAME "FileGroupDescriptorW"
+
 /* A PDF is routinely larger than one wire frame, so it goes in pieces. */
 #define PRINT_CHUNK_BYTES (4u * 1024u * 1024u)
 
@@ -264,6 +273,31 @@ typedef struct
 	CliprdrClientContext* cliprdr;
 	char* outgoingClipboard;
 	pthread_mutex_t clipboardLock;
+
+	/* Files. Only names and sizes are held here; their bytes stay where they
+	 * are until the side that pastes asks for a piece of them. */
+	BOOL wantFiles;
+	/* What the server allows, once it has said so. */
+	BOOL serverFiles;
+	BOOL serverLocks;
+	/* The browser's files, serialised the way the server will ask for them. */
+	BYTE* offeredFiles;
+	UINT32 offeredFilesLength;
+	UINT32 offerId;
+	/* A server that is pasting pins what it pastes, so that the browser may
+	 * copy something else meanwhile. */
+	struct
+	{
+		UINT32 clipDataId;
+		UINT32 offerId;
+		BOOL used;
+	} pinned[MAX_PINNED_OFFERS];
+	/* The files last copied on the remote side; also what they are pinned as. */
+	UINT32 remoteListId;
+	/* What was asked of the server and not answered yet, in order: the answer
+	 * does not say which format it is in. */
+	BOOL awaited[MAX_AWAITED];
+	UINT32 awaitedCount;
 } termixContext;
 
 /* ------------------------------------------------------------------ */
@@ -369,6 +403,16 @@ static void put_u32(BYTE* p, UINT32 v)
 	p[1] = (BYTE)((v >> 8) & 0xFF);
 	p[2] = (BYTE)((v >> 16) & 0xFF);
 	p[3] = (BYTE)((v >> 24) & 0xFF);
+}
+
+static UINT16 read_u16(const BYTE* p)
+{
+	return (UINT16)(p[0] | (p[1] << 8));
+}
+
+static UINT32 read_u32(const BYTE* p)
+{
+	return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
 }
 
 static void wire_error(termixContext* ctx, const char* message)
@@ -1935,10 +1979,16 @@ static UINT tx_SurfaceCommand(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COM
  * CF_UNICODETEXT is UTF-16 with a terminator; the wire format carries UTF-8,
  * so the conversion happens here rather than in the browser.
  *
- * Files and images are deliberately out of scope: they need CLIPRDR's file
- * contents protocol, which is a different feature, not a bigger buffer.
+ * Files work the same way with one more step: the format holds only names and
+ * sizes, and whoever pastes then asks for the contents piece by piece.
+ *
+ *   remote copy  -> we request FileGroupDescriptorW -> FLST to the browser
+ *                -> FGET for a piece -> ClientFileContentsRequest -> FGOT
+ *   browser copy -> FOFR -> we announce FileGroupDescriptorW
+ *                -> ServerFileContentsRequest -> FASK -> FDAT -> the answer
+ *
+ * Images are out of scope.
  */
-#define MAX_CLIPBOARD_BYTES (2u * 1024u * 1024u)
 
 static UINT tx_cliprdr_send_format_list(termixContext* ctx)
 {
@@ -1946,8 +1996,11 @@ static UINT tx_cliprdr_send_format_list(termixContext* ctx)
 		return CHANNEL_RC_OK;
 
 	CLIPRDR_FORMAT format = { 0 };
-	format.formatId = CF_UNICODETEXT;
-	format.formatName = NULL;
+	pthread_mutex_lock(&ctx->clipboardLock);
+	const BOOL files = ctx->offeredFiles != NULL;
+	pthread_mutex_unlock(&ctx->clipboardLock);
+	format.formatId = files ? FILE_LIST_FORMAT_ID : CF_UNICODETEXT;
+	format.formatName = files ? FILE_LIST_FORMAT_NAME : NULL;
 
 	CLIPRDR_FORMAT_LIST list = { 0 };
 	list.common.msgType = CB_FORMAT_LIST;
@@ -1955,6 +2008,280 @@ static UINT tx_cliprdr_send_format_list(termixContext* ctx)
 	list.formats = &format;
 
 	return ctx->cliprdr->ClientFormatList(ctx->cliprdr, &list);
+}
+
+/* What was copied on the remote side, for the browser to offer. No files means
+ * something was copied that cannot be carried over.
+ *
+ *   u32 listId, u32 count, then per file:
+ *   u32 sizeLow, u32 sizeHigh, u8 flags, u16 nameLength, name in UTF-8 */
+#define REMOTE_FILE_DIRECTORY 1u
+#define REMOTE_FILE_SIZE_KNOWN 2u
+
+static void send_remote_files(termixContext* ctx, const FILEDESCRIPTORW* list, UINT32 count)
+{
+	/* A UTF-16 unit is at most three bytes of UTF-8. */
+	const size_t room = 8 + (size_t)count * (11 + 260 * 3);
+	BYTE* payload = (BYTE*)malloc(room);
+	if (!payload)
+		return;
+
+	put_u32(payload, ctx->remoteListId);
+	put_u32(payload + 4, count);
+	size_t at = 8;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const FILEDESCRIPTORW* file = &list[i];
+		char name[260 * 3 + 1] = { 0 };
+		WCHAR wide[261] = { 0 };
+		memcpy(wide, file->cFileName, sizeof(file->cFileName));
+		(void)ConvertWCharToUtf8(wide, name, sizeof(name));
+		const size_t length = strnlen(name, sizeof(name) - 1);
+
+		put_u32(payload + at, file->nFileSizeLow);
+		put_u32(payload + at + 4, file->nFileSizeHigh);
+		payload[at + 8] =
+		    (BYTE)(((file->dwFlags & FD_ATTRIBUTES) &&
+		                    (file->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		                ? REMOTE_FILE_DIRECTORY
+		                : 0) |
+		           ((file->dwFlags & FD_FILESIZE) ? REMOTE_FILE_SIZE_KNOWN : 0));
+		put_u16(payload + at + 9, (UINT16)length);
+		memcpy(payload + at + 11, name, length);
+		at += 11 + length;
+	}
+	wire_send(ctx, "FLST", payload, (UINT32)at);
+	free(payload);
+}
+
+/* The browser holds files to paste:
+ *
+ *   u32 offerId, u32 count, then per file:
+ *   u32 sizeLow, u32 sizeHigh, u16 nameLength, name in UTF-8 */
+static void offer_files(termixContext* ctx, const BYTE* payload, UINT32 length)
+{
+	if (!ctx->wantFiles || !ctx->serverFiles || length < 8)
+		return;
+	const UINT32 count = read_u32(payload + 4);
+	if (count == 0 || count > MAX_CLIPBOARD_FILES)
+		return;
+
+	FILEDESCRIPTORW* list = (FILEDESCRIPTORW*)calloc(count, sizeof(FILEDESCRIPTORW));
+	if (!list)
+		return;
+
+	BYTE* serialised = NULL;
+	UINT32 serialisedLength = 0;
+	size_t at = 8;
+	UINT32 read = 0;
+	for (; read < count && at + 10 <= length; read++)
+	{
+		FILEDESCRIPTORW* file = &list[read];
+		const UINT16 nameLength = read_u16(payload + at + 8);
+		char name[260 * 3 + 1];
+		if (nameLength == 0 || nameLength >= sizeof(name) || at + 10 + nameLength > length)
+			break;
+		memcpy(name, payload + at + 10, nameLength);
+		name[nameLength] = '\0';
+
+		file->dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI;
+		file->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+		file->nFileSizeLow = read_u32(payload + at);
+		file->nFileSizeHigh = read_u32(payload + at + 4);
+		if (ConvertUtf8ToWChar(name, file->cFileName, 260) <= 0)
+			break;
+		at += 10 + nameLength;
+	}
+
+	if (read == count)
+		(void)cliprdr_serialize_file_list_ex(CB_STREAM_FILECLIP_ENABLED, list, count, &serialised,
+		                                     &serialisedLength);
+	free(list);
+	if (!serialised)
+	{
+		fprintf(stderr, "[%s] %u offered files could not be announced\n", TAG, count);
+		fflush(stderr);
+		return;
+	}
+
+	pthread_mutex_lock(&ctx->clipboardLock);
+	free(ctx->offeredFiles);
+	ctx->offeredFiles = serialised;
+	ctx->offeredFilesLength = serialisedLength;
+	ctx->offerId = read_u32(payload);
+	pthread_mutex_unlock(&ctx->clipboardLock);
+
+	tx_cliprdr_send_format_list(ctx);
+}
+
+/* A piece of a file is wanted by the browser. No length asks for the size.
+ *
+ *   u32 streamId, u32 listId, u32 index, u32 positionLow, u32 positionHigh,
+ *   u32 length */
+static void request_remote_piece(termixContext* ctx, const BYTE* payload)
+{
+	const UINT32 listId = read_u32(payload + 4);
+	const UINT32 wanted = read_u32(payload + 20);
+	CLIPRDR_FILE_CONTENTS_REQUEST request = { 0 };
+	request.common.msgType = CB_FILECONTENTS_REQUEST;
+	request.streamId = read_u32(payload);
+	request.listIndex = read_u32(payload + 8);
+	request.dwFlags = wanted ? FILECONTENTS_RANGE : FILECONTENTS_SIZE;
+	request.nPositionLow = read_u32(payload + 12);
+	request.nPositionHigh = read_u32(payload + 16);
+	request.cbRequested = wanted ? wanted : 8;
+	request.haveClipDataId = ctx->serverLocks;
+	request.clipDataId = listId;
+
+	/* Without a pin there is only the newest list, and an older index would
+	 * name another file. */
+	const BOOL gone = !ctx->serverLocks && listId != ctx->remoteListId;
+	if (gone || !ctx->cliprdr || !ctx->cliprdr->ClientFileContentsRequest ||
+	    ctx->cliprdr->ClientFileContentsRequest(ctx->cliprdr, &request) != CHANNEL_RC_OK)
+	{
+		BYTE refused[5] = { 0 };
+		put_u32(refused, request.streamId);
+		wire_send(ctx, "FGOT", refused, sizeof(refused));
+	}
+}
+
+/* The browser is done with a list it was offered. */
+static void release_remote_files(termixContext* ctx, UINT32 listId)
+{
+	if (!ctx->serverLocks || !ctx->cliprdr || !ctx->cliprdr->ClientUnlockClipboardData)
+		return;
+	CLIPRDR_UNLOCK_CLIPBOARD_DATA unlock = { 0 };
+	unlock.common.msgType = CB_UNLOCK_CLIPDATA;
+	unlock.clipDataId = listId;
+	ctx->cliprdr->ClientUnlockClipboardData(ctx->cliprdr, &unlock);
+}
+
+/* A piece the browser asked for: u32 streamId, u8 whether it came, bytes. */
+static UINT tx_cliprdr_ServerFileContentsResponse(CliprdrClientContext* context,
+                                                  const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
+{
+	WINPR_UNUSED(context);
+	termixContext* ctx = g_session;
+	if (!ctx)
+		return CHANNEL_RC_OK;
+
+	const BOOL ok = !(response->common.msgFlags & CB_RESPONSE_FAIL) &&
+	                response->cbRequested <= MAX_FRAME_PAYLOAD - 5 &&
+	                (response->requestedData || response->cbRequested == 0);
+	BYTE head[5];
+	put_u32(head, response->streamId);
+	head[4] = ok ? 1 : 0;
+	wire_send_parts(ctx, "FGOT", head, sizeof(head), response->requestedData,
+	                ok ? response->cbRequested : 0);
+	return CHANNEL_RC_OK;
+}
+
+static void answer_server_piece(termixContext* ctx, UINT32 streamId, BOOL ok, const BYTE* data,
+                                UINT32 length)
+{
+	if (!ctx->cliprdr || !ctx->cliprdr->ClientFileContentsResponse)
+		return;
+	CLIPRDR_FILE_CONTENTS_RESPONSE response = { 0 };
+	response.common.msgType = CB_FILECONTENTS_RESPONSE;
+	response.common.msgFlags = ok ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+	response.streamId = streamId;
+	response.cbRequested = ok ? length : 0;
+	response.requestedData = ok ? data : NULL;
+	ctx->cliprdr->ClientFileContentsResponse(ctx->cliprdr, &response);
+}
+
+/* The server is pasting the browser's files and wants a piece of one. The
+ * browser has it, so the answer comes later, as FDAT.
+ *
+ *   u32 streamId, u32 offerId, u32 index, u32 positionLow, u32 positionHigh,
+ *   u32 length -- none when it is the size that is asked for */
+static UINT tx_cliprdr_ServerFileContentsRequest(CliprdrClientContext* context,
+                                                 const CLIPRDR_FILE_CONTENTS_REQUEST* request)
+{
+	WINPR_UNUSED(context);
+	termixContext* ctx = g_session;
+	if (!ctx)
+		return CHANNEL_RC_OK;
+
+	const BOOL size = (request->dwFlags & FILECONTENTS_SIZE) != 0;
+	pthread_mutex_lock(&ctx->clipboardLock);
+	UINT32 offerId = ctx->offerId;
+	if (request->haveClipDataId)
+		for (UINT32 i = 0; i < MAX_PINNED_OFFERS; i++)
+			if (ctx->pinned[i].used && ctx->pinned[i].clipDataId == request->clipDataId)
+				offerId = ctx->pinned[i].offerId;
+	pthread_mutex_unlock(&ctx->clipboardLock);
+
+	if (!ctx->wantFiles || offerId == 0 ||
+	    (!size && (request->cbRequested == 0 || request->cbRequested > MAX_FRAME_PAYLOAD - 5)))
+	{
+		answer_server_piece(ctx, request->streamId, FALSE, NULL, 0);
+		return CHANNEL_RC_OK;
+	}
+
+	BYTE payload[24];
+	put_u32(payload, request->streamId);
+	put_u32(payload + 4, offerId);
+	put_u32(payload + 8, request->listIndex);
+	put_u32(payload + 12, size ? 0 : request->nPositionLow);
+	put_u32(payload + 16, size ? 0 : request->nPositionHigh);
+	put_u32(payload + 20, size ? 0 : request->cbRequested);
+	wire_send(ctx, "FASK", payload, sizeof(payload));
+	return CHANNEL_RC_OK;
+}
+
+static UINT tx_cliprdr_ServerLockClipboardData(CliprdrClientContext* context,
+                                               const CLIPRDR_LOCK_CLIPBOARD_DATA* lock)
+{
+	WINPR_UNUSED(context);
+	termixContext* ctx = g_session;
+	if (!ctx)
+		return CHANNEL_RC_OK;
+	pthread_mutex_lock(&ctx->clipboardLock);
+	for (UINT32 i = 0; i < MAX_PINNED_OFFERS; i++)
+	{
+		if (ctx->pinned[i].used && ctx->pinned[i].clipDataId != lock->clipDataId)
+			continue;
+		ctx->pinned[i].used = TRUE;
+		ctx->pinned[i].clipDataId = lock->clipDataId;
+		ctx->pinned[i].offerId = ctx->offerId;
+		break;
+	}
+	pthread_mutex_unlock(&ctx->clipboardLock);
+	return CHANNEL_RC_OK;
+}
+
+static UINT tx_cliprdr_ServerUnlockClipboardData(CliprdrClientContext* context,
+                                                 const CLIPRDR_UNLOCK_CLIPBOARD_DATA* unlock)
+{
+	WINPR_UNUSED(context);
+	termixContext* ctx = g_session;
+	if (!ctx)
+		return CHANNEL_RC_OK;
+	pthread_mutex_lock(&ctx->clipboardLock);
+	for (UINT32 i = 0; i < MAX_PINNED_OFFERS; i++)
+		if (ctx->pinned[i].clipDataId == unlock->clipDataId)
+			ctx->pinned[i].used = FALSE;
+	pthread_mutex_unlock(&ctx->clipboardLock);
+	return CHANNEL_RC_OK;
+}
+
+static UINT tx_cliprdr_ServerCapabilities(CliprdrClientContext* context,
+                                          const CLIPRDR_CAPABILITIES* caps)
+{
+	WINPR_UNUSED(context);
+	termixContext* ctx = g_session;
+	if (!ctx || !caps->capabilitySets || caps->cCapabilitiesSets == 0)
+		return CHANNEL_RC_OK;
+	const CLIPRDR_GENERAL_CAPABILITY_SET* general =
+	    (const CLIPRDR_GENERAL_CAPABILITY_SET*)caps->capabilitySets;
+	ctx->serverFiles = (general->generalFlags & CB_STREAM_FILECLIP_ENABLED) != 0;
+	ctx->serverLocks = (general->generalFlags & CB_CAN_LOCK_CLIPDATA) != 0;
+	fprintf(stderr, "[%s] clipboard: files %s, host %s them%s\n", TAG,
+	        ctx->wantFiles ? "on" : "off", ctx->serverFiles ? "allows" : "does not allow",
+	        ctx->serverLocks ? ", pins" : "");
+	fflush(stderr);
+	return CHANNEL_RC_OK;
 }
 
 /* The server is ready to talk. Announce what this client can do, then say the
@@ -1970,6 +2297,9 @@ static UINT tx_cliprdr_MonitorReady(CliprdrClientContext* context,
 	general.capabilitySetLength = 12;
 	general.version = CB_CAPS_VERSION_2;
 	general.generalFlags = CB_USE_LONG_FORMAT_NAMES;
+	if (g_session && g_session->wantFiles)
+		general.generalFlags |=
+		    CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_CAN_LOCK_CLIPDATA;
 
 	CLIPRDR_CAPABILITIES caps = { 0 };
 	caps.cCapabilitiesSets = 1;
@@ -2006,22 +2336,54 @@ static UINT tx_cliprdr_ServerFormatList(CliprdrClientContext* context,
 			return rc;
 	}
 
-	UINT32 wanted = 0;
+	termixContext* ctx = g_session;
+	if (!ctx)
+		return CHANNEL_RC_OK;
+
+	UINT32 text = 0;
+	UINT32 files = 0;
 	for (UINT32 i = 0; i < formatList->numFormats; i++)
 	{
 		const UINT32 id = formatList->formats[i].formatId;
+		const char* name = formatList->formats[i].formatName;
 		if (id == CF_UNICODETEXT)
-		{
-			wanted = id;
-			break;
-		}
+			text = id;
 		/* CF_TEXT is the fallback: still text, just in the server's codepage. */
-		if (id == CF_TEXT && wanted == 0)
-			wanted = id;
+		else if (id == CF_TEXT && text == 0)
+			text = id;
+		else if (name && strcmp(name, FILE_LIST_FORMAT_NAME) == 0)
+			files = id;
 	}
+	if (!ctx->wantFiles || !ctx->serverFiles)
+		files = 0;
 
+	/* The browser is told about every copy, transferable or not: until the
+	 * viewer copies something of their own, this is the newer clipboard and
+	 * must not be replaced by theirs. */
+	if (ctx->wantFiles && formatList->numFormats > 0 && files == 0 && text == 0)
+		send_remote_files(ctx, NULL, 0);
+
+	const UINT32 wanted = files ? files : text;
 	if (wanted == 0 || !context->ClientFormatDataRequest)
 		return CHANNEL_RC_OK;
+
+	/* Pinned before it is asked for, so that what is copied next does not take
+	 * these files away from a browser that is still saving them. */
+	if (files)
+	{
+		ctx->remoteListId++;
+		if (ctx->serverLocks && context->ClientLockClipboardData)
+		{
+			CLIPRDR_LOCK_CLIPBOARD_DATA lock = { 0 };
+			lock.common.msgType = CB_LOCK_CLIPDATA;
+			lock.clipDataId = ctx->remoteListId;
+			context->ClientLockClipboardData(context, &lock);
+		}
+	}
+
+	if (ctx->awaitedCount == MAX_AWAITED)
+		return CHANNEL_RC_OK;
+	ctx->awaited[ctx->awaitedCount++] = files != 0;
 
 	CLIPRDR_FORMAT_DATA_REQUEST request = { 0 };
 	request.common.msgType = CB_FORMAT_DATA_REQUEST;
@@ -2035,10 +2397,32 @@ static UINT tx_cliprdr_ServerFormatDataResponse(
 {
 	WINPR_UNUSED(context);
 	termixContext* ctx = g_session;
-	if (!ctx || !response || (response->common.msgFlags & CB_RESPONSE_FAIL))
+	if (!ctx || !response)
+		return CHANNEL_RC_OK;
+
+	BOOL files = FALSE;
+	if (ctx->awaitedCount > 0)
+	{
+		files = ctx->awaited[0];
+		ctx->awaitedCount--;
+		memmove(ctx->awaited, ctx->awaited + 1, ctx->awaitedCount * sizeof(ctx->awaited[0]));
+	}
+	if (response->common.msgFlags & CB_RESPONSE_FAIL)
 		return CHANNEL_RC_OK;
 
 	const UINT32 length = response->common.dataLen;
+	if (files)
+	{
+		FILEDESCRIPTORW* list = NULL;
+		UINT32 count = 0;
+		if (length >= 4 && response->requestedFormatData &&
+		    cliprdr_parse_file_list(response->requestedFormatData, length, &list, &count) ==
+		        NO_ERROR &&
+		    list && count > 0 && count <= MAX_CLIPBOARD_FILES)
+			send_remote_files(ctx, list, count);
+		free(list);
+		return CHANNEL_RC_OK;
+	}
 	if (length == 0 || length > MAX_CLIPBOARD_BYTES || !response->requestedFormatData)
 		return CHANNEL_RC_OK;
 
@@ -2060,6 +2444,28 @@ static UINT tx_cliprdr_ServerFormatDataRequest(CliprdrClientContext* context,
 	termixContext* ctx = g_session;
 	CLIPRDR_FORMAT_DATA_RESPONSE response = { 0 };
 	response.common.msgType = CB_FORMAT_DATA_RESPONSE;
+
+	if (ctx && request->requestedFormatId == FILE_LIST_FORMAT_ID)
+	{
+		BYTE* list = NULL;
+		UINT32 length = 0;
+		pthread_mutex_lock(&ctx->clipboardLock);
+		if (ctx->offeredFiles && (list = (BYTE*)malloc(ctx->offeredFilesLength)))
+		{
+			length = ctx->offeredFilesLength;
+			memcpy(list, ctx->offeredFiles, length);
+		}
+		pthread_mutex_unlock(&ctx->clipboardLock);
+
+		response.common.msgFlags = list ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+		response.common.dataLen = length;
+		response.requestedFormatData = list;
+		const UINT rc = context->ClientFormatDataResponse
+		                    ? context->ClientFormatDataResponse(context, &response)
+		                    : CHANNEL_RC_OK;
+		free(list);
+		return rc;
+	}
 
 	WCHAR* wide = NULL;
 	size_t wideLength = 0;
@@ -2165,8 +2571,13 @@ static void tx_OnChannelConnected(void* context, const ChannelConnectedEventArgs
 		cliprdr->ServerFormatList = tx_cliprdr_ServerFormatList;
 		cliprdr->ServerFormatDataRequest = tx_cliprdr_ServerFormatDataRequest;
 		cliprdr->ServerFormatDataResponse = tx_cliprdr_ServerFormatDataResponse;
+		cliprdr->ServerCapabilities = tx_cliprdr_ServerCapabilities;
+		cliprdr->ServerFileContentsRequest = tx_cliprdr_ServerFileContentsRequest;
+		cliprdr->ServerFileContentsResponse = tx_cliprdr_ServerFileContentsResponse;
+		cliprdr->ServerLockClipboardData = tx_cliprdr_ServerLockClipboardData;
+		cliprdr->ServerUnlockClipboardData = tx_cliprdr_ServerUnlockClipboardData;
 
-		fprintf(stderr, "[%s] clipboard channel attached (text only)\n", TAG);
+		fprintf(stderr, "[%s] clipboard channel attached\n", TAG);
 		fflush(stderr);
 		return;
 	}
@@ -2688,15 +3099,7 @@ static void tx_post_disconnect(freerdp* instance)
 /* input                                                               */
 /* ------------------------------------------------------------------ */
 
-static UINT16 read_u16(const BYTE* p)
-{
-	return (UINT16)(p[0] | (p[1] << 8));
-}
 
-static UINT32 read_u32(const BYTE* p)
-{
-	return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
-}
 
 /*
  * Input that goes nowhere is silent by nature: a browser that never sends and a
@@ -2783,6 +3186,14 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 		if (frameId & FLUSH_FRAME_BIT)
 			__atomic_store_n(&ctx->flushAcked, frameId & ~FLUSH_FRAME_BIT, __ATOMIC_RELEASE);
 	}
+	else if (memcmp(magic, "FOFR", 4) == 0)
+		offer_files(ctx, payload, length);
+	else if (memcmp(magic, "FDAT", 4) == 0 && length >= 5)
+		answer_server_piece(ctx, read_u32(payload), payload[4] != 0, payload + 5, length - 5);
+	else if (memcmp(magic, "FGET", 4) == 0 && length >= 24)
+		request_remote_piece(ctx, payload);
+	else if (memcmp(magic, "FREL", 4) == 0 && length >= 4)
+		release_remote_files(ctx, read_u32(payload));
 	else if (memcmp(magic, "CLIP", 4) == 0)
 	{
 		/* Held, not pushed: the server pulls the bytes only if something
@@ -2798,6 +3209,10 @@ static void handle_input(termixContext* ctx, const char magic[4], const BYTE* pa
 				pthread_mutex_lock(&ctx->clipboardLock);
 				free(ctx->outgoingClipboard);
 				ctx->outgoingClipboard = copy;
+				/* The newer copy wins. What the server is still pasting is
+				 * pinned, and the browser keeps those files. */
+				free(ctx->offeredFiles);
+				ctx->offeredFiles = NULL;
 				pthread_mutex_unlock(&ctx->clipboardLock);
 
 				tx_cliprdr_send_format_list(ctx);
@@ -2965,6 +3380,7 @@ static void tx_client_free(freerdp* instance, rdpContext* context)
 	pthread_mutex_destroy(&ctx->dispLock);
 	free(ctx->shadow);
 	free(ctx->scratch);
+	free(ctx->offeredFiles);
 	free(ctx->outgoingClipboard);
 }
 
@@ -3159,6 +3575,8 @@ static int run_session(int sock, const char* json)
 	ctx->wantPrinter = json_bool(json, "printer", FALSE);
 	/* A browser that does not know CPYR would skip it and be wrong for good. */
 	ctx->copyRects = json_bool(json, "copyRects", FALSE);
+	/* Announced only for a browser that can answer: a paste would wait. */
+	ctx->wantFiles = json_bool(json, "fileClipboard", FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_ExternalCertificateManagement, TRUE);
 
 	fprintf(stderr, "[%s] connecting to %s:%u as '%s' domain '%s' %ux%u\n", TAG,

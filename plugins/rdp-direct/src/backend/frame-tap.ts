@@ -2,6 +2,13 @@
 const MAX_TAPPED_BYTES = 64 * 1024;
 const HEADER_BYTES = 8;
 
+/** Frames that carry the names or contents of copied files. */
+export const FILE_FRAMES: ReadonlySet<string> = new Set([
+  "FLST",
+  "FGOT",
+  "FASK",
+]);
+
 /**
  * Reads the few frames meant for this side out of a stream it otherwise only
  * relays.
@@ -9,6 +16,9 @@ const HEADER_BYTES = 8;
  * The bytes go to the browser as they came. This follows the frame headers
  * past them and collects a payload only when its magic was asked for, so the
  * pictures are neither copied nor held up.
+ *
+ * It can also pass the stream on with some frames left out, for a reader that
+ * must not have them.
  */
 export class FrameTap {
   private header = Buffer.alloc(HEADER_BYTES);
@@ -16,12 +26,27 @@ export class FrameTap {
   private remaining = 0;
   private wanted: ((payload: Buffer) => void) | null = null;
   private parts: Buffer[] = [];
+  private skipping = false;
+  private kept: Buffer[] = [];
 
   constructor(
     private readonly handlers: Record<string, (payload: Buffer) => void>,
+    private readonly filtered?: {
+      without: ReadonlySet<string>;
+      write(bytes: Buffer): void;
+    },
   ) {}
 
   push(chunk: Buffer): void {
+    this.follow(chunk);
+    if (this.kept.length === 0) return;
+    this.filtered?.write(
+      this.kept.length === 1 ? this.kept[0] : Buffer.concat(this.kept),
+    );
+    this.kept = [];
+  }
+
+  private follow(chunk: Buffer): void {
     let offset = 0;
     while (offset < chunk.length) {
       if (this.remaining === 0) {
@@ -35,7 +60,10 @@ export class FrameTap {
         if (this.headerFilled < HEADER_BYTES) return;
         this.headerFilled = 0;
         this.remaining = this.header.readUInt32LE(4);
-        const handler = this.handlers[this.header.toString("latin1", 0, 4)];
+        const magic = this.header.toString("latin1", 0, 4);
+        const handler = this.handlers[magic];
+        this.skipping = this.filtered?.without.has(magic) ?? true;
+        if (!this.skipping) this.kept.push(Buffer.from(this.header));
         this.wanted =
           handler && this.remaining <= MAX_TAPPED_BYTES ? handler : null;
         this.parts = [];
@@ -46,6 +74,7 @@ export class FrameTap {
       const take = Math.min(this.remaining, chunk.length - offset);
       if (this.wanted)
         this.parts.push(Buffer.from(chunk.subarray(offset, offset + take)));
+      if (!this.skipping) this.kept.push(chunk.subarray(offset, offset + take));
       this.remaining -= take;
       offset += take;
       if (this.remaining === 0) this.finish();

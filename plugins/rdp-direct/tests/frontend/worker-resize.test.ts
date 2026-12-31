@@ -85,8 +85,8 @@ describe("a desktop of another size", () => {
 
     await send({ type: "avc", payload: avc(5, 8) });
     await send({ type: "avc", payload: avc(1, 9) });
-    const decoded = decoder.decode.mock.calls.map(
-      ([chunk]: unknown[]) => (chunk as { data: Uint8Array }).data.at(-1),
+    const decoded = decoder.decode.mock.calls.map(([chunk]: unknown[]) =>
+      (chunk as { data: Uint8Array }).data.at(-1),
     );
     // The old key frame is not among them: replayed, it would be painted.
     expect(new Set(decoded)).toEqual(new Set([8, 9]));

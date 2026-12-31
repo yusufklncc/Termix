@@ -95,6 +95,14 @@
             "descriptionKey": "settings.host.enablePrinting.description",
             "requires": "enableRdpDirect",
             "default": false
+          },
+          {
+            "key": "enableFileClipboard",
+            "type": "boolean",
+            "labelKey": "settings.host.enableFileClipboard.label",
+            "descriptionKey": "settings.host.enableFileClipboard.description",
+            "requires": "enableRdpDirect",
+            "default": true
           }
         ]
       }

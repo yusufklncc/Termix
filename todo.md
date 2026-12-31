@@ -846,3 +846,11 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
 - [x] Kopan oturum kendiliğinden bağlanıyor (`LOST`), reddedilen bağlanmıyor
 - [ ] Gerçek Windows'ta denenmedi; H.264 hostta boyut değişimi yalnız birim
       testiyle doğrulandı (test tarayıcısında H.264 çözücüsü yok)
+- [x] Dosya kopyala-yapıştır, iki yönde (`FLST`/`FGET`, `FOFR`/`FASK`); host
+      ayarı `enableFileClipboard`, varsayılan açık; oturum kaydına yazılmıyor.
+      FreeRDP sunucu kütüphanesiyle yazılmış deneme sunucusunda ve gerçek
+      tarayıcı koduyla denendi: 1,5 MB ve 3 MB dosyaların özeti aynı, klasör zip
+- [x] Uzakta dosya kopyalayıp sekmeye tıklayınca eski yerel metin uzak panonun
+      üstüne yazılıyordu; artık aynı metin ikinci kez gönderilmiyor
+- [ ] Windows Gezgini ile dosya aktarımı denenmedi
+- Olmayan: panoda resim, Mac'te `Cmd+V` ile dosya

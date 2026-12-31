@@ -5,7 +5,7 @@ import type {
 } from "@termix-ssh/plugin-sdk/backend";
 import { resolveRdpBridgeOptions } from "./bridge-config.js";
 import { resolveDisplaySize } from "./display-size.js";
-import { FrameTap } from "./frame-tap.js";
+import { FILE_FRAMES, FrameTap } from "./frame-tap.js";
 import {
   acceptedFingerprint,
   certificateStore,
@@ -127,6 +127,7 @@ export async function runSession({
     ignoreCert: true,
     printer: settings.printing,
     copyRects: url.searchParams.get("copyRects") === "1",
+    fileClipboard: settings.files && url.searchParams.get("files") === "1",
   };
 
   const bridgeUrl = (await ctx.settings.get<string>("bridgeUrl")) ?? "";
@@ -221,26 +222,32 @@ export async function runSession({
     );
   });
 
-  const tap = new FrameTap({
-    CERT: (payload) => {
-      const report = parseCertificateReport(payload);
-      if (!report?.accepted || report.fingerprint === known) return;
-      ctx.log.info(
-        `Direct RDP host ${hostId} certificate ${known ? "replaced by the viewer" : "remembered"}: ${report.fingerprint}`,
-      );
-      certificates
-        .remember(report.fingerprint, report.subject)
-        .catch((error: unknown) => {
-          ctx.log.warn(
-            `Could not remember the certificate of host ${hostId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        });
+  const tap = new FrameTap(
+    {
+      CERT: (payload) => {
+        const report = parseCertificateReport(payload);
+        if (!report?.accepted || report.fingerprint === known) return;
+        ctx.log.info(
+          `Direct RDP host ${hostId} certificate ${known ? "replaced by the viewer" : "remembered"}: ${report.fingerprint}`,
+        );
+        certificates
+          .remember(report.fingerprint, report.subject)
+          .catch((error: unknown) => {
+            ctx.log.warn(
+              `Could not remember the certificate of host ${hostId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          });
+      },
     },
-  });
+    /*
+     * A recording shows what was on the screen. Files that went over the
+     * clipboard were not, and whoever may watch it was not given them.
+     */
+    { without: FILE_FRAMES, write: (bytes) => recorder?.write(bytes) },
+  );
 
   bridge.on("data", (chunk: Buffer) => {
     tap.push(chunk);
-    recorder?.write(chunk);
     if (ws.readyState === OPEN) ws.send(chunk);
   });
 

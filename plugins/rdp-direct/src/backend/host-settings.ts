@@ -4,6 +4,8 @@ export interface RdpDirectHostSettings {
   enabled: boolean;
   port: number;
   printing: boolean;
+  /** Files may cross with the clipboard, in both directions. */
+  files: boolean;
 }
 
 export const DEFAULT_PORT = 3389;
@@ -28,5 +30,6 @@ export async function readHostSettings(
      * that refuses the printer refuses to connect at all.
      */
     printing: values.enablePrinting === true,
+    files: values.enableFileClipboard !== false,
   };
 }

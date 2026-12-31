@@ -18,27 +18,30 @@ Bütün sayısal alanlar **little-endian**.
 
 ## Köprü → Termix → tarayıcı
 
-| Magic  | Payload                                                      | Açıklama                                     |
-| ------ | ------------------------------------------------------------ | -------------------------------------------- |
-| `HELO` | `u32 width`, `u32 height`                                    | Oturum açıldı, masaüstü boyutu               |
-| `SURF` | `u16 surfaceId`, `u16 width`, `u16 height`, `u8 pixelFormat` | Yüzey oluşturuldu                            |
-| `DELS` | `u16 surfaceId`                                              | Yüzey silindi                                |
-| `SMAP` | `u16 surfaceId`, `u32 originX`, `u32 originY`                | Yüzey çıktıya bağlandı                       |
-| `FBEG` | `u32 frameId`                                                | Kare başlangıcı                              |
-| `FEND` | `u32 frameId`                                                | Kare sonu — tarayıcı burada `FACK` gönderir  |
-| `AVCF` | aşağıya bak                                                  | **AVC420 H.264 karesi**                      |
-| `AVCX` | `AVCF` ile aynı                                              | Çözülecek ama **çizilmeyecek** H.264 karesi  |
-| `CURS` | aşağıya bak                                                  | İmleç şekli                                  |
-| `CURD` | boş                                                          | Varsayılan imlece dön                        |
-| `CLIP` | UTF-8 metin                                                  | Pano — **çift yönlü**                        |
-| `RECT` | aşağıya bak                                                  | Decode edilmiş ham bölge (H.264 olmayan)     |
-| `RECW` | aşağıya bak                                                  | Aynı bölge, WebP olarak                      |
-| `CPYR` | aşağıya bak                                                  | Ekrandaki pikselleri taşı                    |
-| `WARN` | ASCII kod                                                    | Oturumu öldürmeyen uyarı                     |
-| `CERT` | UTF-8 JSON                                                   | Sunucunun gösterdiği sertifika               |
-| `LOST` | boş                                                          | Ardından gelen `ERRR` yeniden denemeye değer |
-| `ERRR` | UTF-8 metin                                                  | Hata                                         |
-| `BYE ` | `u32 reason`                                                 | Oturum kapandı                               |
+| Magic  | Payload                                                      | Açıklama                                       |
+| ------ | ------------------------------------------------------------ | ---------------------------------------------- |
+| `HELO` | `u32 width`, `u32 height`                                    | Oturum açıldı, masaüstü boyutu                 |
+| `SURF` | `u16 surfaceId`, `u16 width`, `u16 height`, `u8 pixelFormat` | Yüzey oluşturuldu                              |
+| `DELS` | `u16 surfaceId`                                              | Yüzey silindi                                  |
+| `SMAP` | `u16 surfaceId`, `u32 originX`, `u32 originY`                | Yüzey çıktıya bağlandı                         |
+| `FBEG` | `u32 frameId`                                                | Kare başlangıcı                                |
+| `FEND` | `u32 frameId`                                                | Kare sonu — tarayıcı burada `FACK` gönderir    |
+| `AVCF` | aşağıya bak                                                  | **AVC420 H.264 karesi**                        |
+| `AVCX` | `AVCF` ile aynı                                              | Çözülecek ama **çizilmeyecek** H.264 karesi    |
+| `CURS` | aşağıya bak                                                  | İmleç şekli                                    |
+| `CURD` | boş                                                          | Varsayılan imlece dön                          |
+| `CLIP` | UTF-8 metin                                                  | Pano — **çift yönlü**                          |
+| `FLST` | aşağıya bak                                                  | Uzakta kopyalanan dosyaların listesi           |
+| `FGOT` | `u32 streamId`, `u8 ok`, veri                                | `FGET` yanıtı                                  |
+| `FASK` | aşağıya bak                                                  | Sunucu, sunulan bir dosyanın parçasını istiyor |
+| `RECT` | aşağıya bak                                                  | Decode edilmiş ham bölge (H.264 olmayan)       |
+| `RECW` | aşağıya bak                                                  | Aynı bölge, WebP olarak                        |
+| `CPYR` | aşağıya bak                                                  | Ekrandaki pikselleri taşı                      |
+| `WARN` | ASCII kod                                                    | Oturumu öldürmeyen uyarı                       |
+| `CERT` | UTF-8 JSON                                                   | Sunucunun gösterdiği sertifika                 |
+| `LOST` | boş                                                          | Ardından gelen `ERRR` yeniden denemeye değer   |
+| `ERRR` | UTF-8 metin                                                  | Hata                                           |
+| `BYE ` | `u32 reason`                                                 | Oturum kapandı                                 |
 
 ### `AVCF` payload'ı
 
@@ -92,6 +95,10 @@ hızını ve gecikmesini loga yazar (`browser painted … frames/s`).
 | `EMOU` | `u16 flags`, `u16 x`, `u16 y` | Genişletilmiş fare (yan tuşlar)                             |
 | `FACK` | `u32 frameId`                 | Kare onayı — akış kontrolü                                  |
 | `SIZE` | `u16 width`, `u16 height`     | Masaüstü bu boyutta olsun; sunucu kabul ederse `HELO` gelir |
+| `FOFR` | aşağıya bak                   | Bu dosyalar uzakta yapıştırılabilir                         |
+| `FDAT` | `u32 streamId`, `u8 ok`, veri | `FASK` yanıtı                                               |
+| `FGET` | aşağıya bak                   | Uzaktaki dosyanın bir parçasını iste                        |
+| `FREL` | `u32 listId`                  | Bu listeyle işim bitti                                      |
 
 ### `CONN` JSON'u
 
@@ -106,7 +113,8 @@ hızını ve gecikmesini loga yazar (`browser painted … frames/s`).
   "height": 1080,
   "certFingerprint": "",
   "security": "any",
-  "copyRects": true
+  "copyRects": true,
+  "fileClipboard": true
 }
 ```
 
@@ -192,6 +200,25 @@ okuyabilir, ve "kullanıcı kopyaladı" diyen bir olay yok. Bu yüzden yerel pan
 oturuma **tıklandığında** okunur — yapıştırmadan hemen önceki an. Firefox'ta
 okuma atlanır; izin modeli sormak yerine hata veriyor. Mevcut guacd yolu da
 aynı şeyi yapıyor.
+
+## `FLST`, `FOFR` … — dosya panosu
+
+Pano dosyanın kendisini değil adını ve boyutunu taşır; içeriği yapıştıran taraf
+parça parça ister. Yalnızca `CONN`'da `"fileClipboard": true` varsa açıktır.
+
+```
+FLST  u32 listId, u32 count, count × { u32 sizeLow, u32 sizeHigh, u8 flags, u16 nameLen, ad (UTF-8) }
+      flags: 1 = klasör, 2 = boyut biliniyor. count = 0: taşınamayan bir şey kopyalandı (ör. resim)
+FGET  u32 streamId, u32 listId, u32 index, u32 posLow, u32 posHigh, u32 length   (length 0 = boyutu sor)
+FOFR  u32 offerId, u32 count, count × { u32 sizeLow, u32 sizeHigh, u16 nameLen, ad (UTF-8) }
+FASK  u32 streamId, u32 offerId, u32 index, u32 posLow, u32 posHigh, u32 length   (length 0 = boyutu sor)
+```
+
+Boyut yanıtı 8 bayt, little-endian. Sunucu destekliyorsa köprü listeyi sunucuda
+kilitler (`CB_LOCK_CLIPDATA`): tarayıcı bir dosyayı indirirken uzakta başka bir
+şey kopyalanabilir. `FREL` kilidi açar.
+
+`FLST`, `FGOT` ve `FASK` oturum kaydına **yazılmaz**.
 
 ## `RECT` — H.264 göndermeyen sunucular için
 

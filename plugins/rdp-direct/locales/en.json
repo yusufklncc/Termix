@@ -19,6 +19,10 @@
         "label": "RDP port",
         "description": "The port the host listens on for RDP."
       },
+      "enableFileClipboard": {
+        "label": "Copy and paste files",
+        "description": "Files copied on one side can be pasted on the other. Turn it off for a host files must not leave or reach. Text is not affected."
+      },
       "enablePrinting": {
         "label": "Printing",
         "description": "Offer a printer to the session. Off by default: it has only been tried on a few Windows versions."
@@ -36,6 +40,15 @@
     "connectionFailed": "Direct RDP session failed",
     "dismiss": "Dismiss",
     "dontShowAgain": "Don't show again",
+    "filesAvailable": "Copied on the remote desktop: {{names}} ({{size}})",
+    "filesCancel": "Cancel",
+    "filesMore": "{{names}} and {{count}} more",
+    "filesNotOffered": "Not copied: {{names}}. Folders and files over 2 GB cannot be pasted into the remote desktop, and no more than 1000 at a time.",
+    "filesOffered": "{{names}} can be pasted on the remote desktop now, with Ctrl+V in a folder there.",
+    "filesSaveFailed": "Could not save {{names}}. The remote desktop did not hand over the contents; copy it there again and retry.",
+    "filesSaving": "Saving {{names}}: {{percent}}%",
+    "filesSending": "Sending {{names}}: {{percent}}%",
+    "filesTooLarge": "{{names}} is too large to save this way. The limit is 2 GB per file and 3.7 GB in all.",
     "insecureContext": "Direct RDP needs HTTPS. Browsers only allow video decoding and audio on secure pages, and this one was opened over plain HTTP. Enable SSL on the Termix server (ENABLE_SSL) and open it over https://, or open this host with the RDP tab instead, which decodes on the server.",
     "noH264": "This host draws without H.264, which is normal for a server. Text, scrolling and windows are fine this way; video and animation are less smooth. If you need those, \"Prioritize H.264/AVC 444 graphics mode\" on the target turns H.264 on, at the cost of that machine's own CPU.",
     "printed": "{{name}} was printed on the remote desktop.",

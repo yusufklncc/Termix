@@ -249,6 +249,15 @@ export function RdpDirectSection(props: HostEditorSectionProps) {
             onChange={(value: boolean) => set("enablePrinting", value)}
           />
         </SettingRow>
+        <SettingRow
+          label={t("settings.host.enableFileClipboard.label")}
+          description={t("settings.host.enableFileClipboard.description")}
+        >
+          <FakeSwitch
+            checked={settings.enableFileClipboard !== false}
+            onChange={(value: boolean) => set("enableFileClipboard", value)}
+          />
+        </SettingRow>
       </SectionCard>
 
       {loginSectionVisible(protocols ?? {}) ? (

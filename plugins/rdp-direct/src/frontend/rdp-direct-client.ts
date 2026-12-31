@@ -3,6 +3,11 @@ import { attachKeyboardLock, type KeyboardLockState } from "./keyboard-lock.ts";
 // new Worker(new URL(...)), and the decoder has to be off the main thread.
 import decoderWorkerUrl from "./generated/rdp-decoder.worker.js?url";
 import { encodeRdpFrame, readHelo, RdpFrameReader } from "./rdp-wire.ts";
+import {
+  createFileClipboard,
+  type FileActivity,
+  type SavedFile,
+} from "./rdp-files.ts";
 import { createRdpRenderer } from "./rdp-render.ts";
 import type { PrintedDocument } from "./rdp-print.ts";
 import {
@@ -83,6 +88,10 @@ export interface RdpDirectOptions {
   onNotice?(code: string): void;
   /** A document the remote desktop printed, ready to save. */
   onPrinted?(document: PrintedDocument): void;
+  /** What is happening to files on the clipboard, or nothing any more. */
+  onFiles?(activity: FileActivity | null): void;
+  /** A file copied on the remote desktop, fetched and ready to save. */
+  onFileSaved?(file: SavedFile): void;
 }
 
 export interface CertificateChange {
@@ -97,8 +106,18 @@ export interface CertificateChange {
 const RESIZE_SETTLE_MS = 350;
 const MIN_DESKTOP_EDGE = 200;
 
+/* How long the server gets to take in what was just put on its clipboard
+ * before the paste that is for it. It says nothing when it has. */
+const TEXT_SETTLE_MS = 60;
+const FILES_SETTLE_MS = 250;
+/* The browser's own paste event follows the key at once, or not at all. */
+const PASTE_EVENT_MS = 80;
+
 export interface RdpDirectHandle {
   close(): void;
+  /** Fetches the files last copied on the remote desktop. */
+  saveFiles(): void;
+  dismissFiles(): void;
 }
 
 /*
@@ -146,6 +165,8 @@ export function connectRdpDirect({
   onKeyboardLock,
   onNotice,
   onPrinted,
+  onFiles,
+  onFileSaved,
 }: RdpDirectOptions): RdpDirectHandle {
   // Whatever ends the session first is the reason; what follows from it (the
   // bridge saying goodbye, the socket closing) must not replace it.
@@ -170,6 +191,8 @@ export function connectRdpDirect({
   // A bridge only sends CPYR to a browser that says it can: one that skipped it
   // would show the wrong picture from then on.
   url.searchParams.set("copyRects", "1");
+  // The same for files: a paste would wait for an answer that never comes.
+  url.searchParams.set("files", "1");
 
   const worker = new Worker(decoderWorkerUrl, { type: "module" });
 
@@ -262,12 +285,32 @@ export function connectRdpDirect({
    * follows it -- including skipping Firefox, where the read is gated in a way
    * that makes it fail rather than prompt.
    */
+
+  // The text both sides already have. Sending it again would replace what was
+  // copied over there since: a picture, or a file.
+  let sharedText: string | null = null;
+  /*
+   * Whether the remote clipboard is known to be the newer one: something was
+   * copied over there that this side cannot see, or files were dropped here,
+   * which the local clipboard knows nothing of. Holds until the viewer leaves
+   * the window, which is what copying something else takes.
+   */
+  let remoteIsNewer = false;
+
+  const sendText = (text: string): boolean => {
+    if (!text || text === sharedText) return false;
+    sharedText = text;
+    send("CLIP", new TextEncoder().encode(text));
+    return true;
+  };
+
   const sendClipboardToRemote = () => {
     if (isFirefoxBrowser() || !navigator.clipboard?.readText) return;
+    if (remoteIsNewer) return;
     navigator.clipboard
       .readText()
       .then((text) => {
-        if (text) send("CLIP", new TextEncoder().encode(text));
+        if (!remoteIsNewer) sendText(text);
       })
       // Denied permission or an unfocused document. Neither is worth
       // reporting: the session works, this one direction does not.
@@ -276,8 +319,69 @@ export function connectRdpDirect({
 
   const receiveClipboard = (payload: Uint8Array) => {
     const text = new TextDecoder().decode(payload);
-    if (!text || !navigator.clipboard?.writeText) return;
+    if (!text) return;
+    sharedText = text;
+    remoteIsNewer = false;
+    if (!navigator.clipboard?.writeText) return;
     navigator.clipboard.writeText(text).catch(() => {});
+  };
+
+  /* ---- files ---- */
+
+  const files = createFileClipboard({
+    send: (magic, payload) => send(magic, payload),
+    onActivity: (activity) => {
+      if (!closed) onFiles?.(activity);
+    },
+    onSaved: (file) => {
+      if (!closed) onFileSaved?.(file);
+    },
+  });
+
+  /** Files already offered from the local clipboard, to offer them once. */
+  let offeredFiles = "";
+
+  const isFileDrag = (event: DragEvent) =>
+    event.dataTransfer?.types.includes("Files") === true;
+
+  const onDragOver = (event: DragEvent) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  };
+
+  const onDrop = (event: DragEvent) => {
+    if (!isFileDrag(event) || !event.dataTransfer) return;
+    // Without this the browser leaves Termix to open the file.
+    event.preventDefault();
+    const dropped = [...event.dataTransfer.items]
+      // A folder comes as a File too, one that cannot be read.
+      .filter((item) => !item.webkitGetAsEntry?.()?.isDirectory)
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (files.offer(dropped)) remoteIsNewer = true;
+    surface.focus();
+  };
+
+  /** Puts what a paste event carries on the remote clipboard, if it is new. */
+  const takeFromPaste = (data: DataTransfer | null): number => {
+    if (!data || remoteIsNewer) return 0;
+    // A copied picture comes as a file the browser has just made up.
+    const pasted = [...data.files].filter(
+      (file) =>
+        file.name !== "image.png" || Date.now() - file.lastModified > 2000,
+    );
+    if (pasted.length > 0) {
+      const signature = pasted
+        .map((file) => `${file.name}/${file.size}/${file.lastModified}`)
+        .join("|");
+      if (signature === offeredFiles) return 0;
+      offeredFiles = signature;
+      return files.offer(pasted) ? FILES_SETTLE_MS : 0;
+    }
+    if (!sendText(data.getData("text/plain"))) return 0;
+    offeredFiles = "";
+    return TEXT_SETTLE_MS;
   };
 
   /* ---- cursor ---- */
@@ -365,10 +469,71 @@ export function connectRdpDirect({
 
   const onContextMenu = (event: Event) => event.preventDefault();
 
+  /*
+   * Ctrl+V waits until what it is to paste has arrived.
+   *
+   * The key is left to the browser, which answers with a paste event: the only
+   * way a page is given copied files, and in Firefox the only way it is given
+   * anything. The remote desktop gets the key after that.
+   */
+  let paste: {
+    timer: ReturnType<typeof setTimeout>;
+    released: boolean;
+  } | null = null;
+
+  const pressPaste = () => {
+    if (!paste) return;
+    const { released } = paste;
+    paste = null;
+    const key = (code: string, down: boolean) => {
+      const event = rdpKeyEvent(code, down);
+      if (event) send("KEYE", u16(event.flags, event.code));
+    };
+    // Let go of while it waited, Ctrl would be missing from it.
+    const ctrl = heldKeys.has("ControlLeft") || heldKeys.has("ControlRight");
+    if (!ctrl) key("ControlLeft", true);
+    key("KeyV", true);
+    if (released || !ctrl) key("KeyV", false);
+    else heldKeys.add("KeyV");
+    if (!ctrl) key("ControlLeft", false);
+  };
+
+  const pasteIn = (ms: number) => {
+    if (!paste) return;
+    clearTimeout(paste.timer);
+    paste.timer = setTimeout(pressPaste, ms);
+  };
+
+  const onPaste = (event: ClipboardEvent) => {
+    event.preventDefault();
+    const wait = takeFromPaste(event.clipboardData);
+    pasteIn(wait);
+  };
+
   const onKeyDown = (event: KeyboardEvent) => {
     const key = rdpKeyEvent(event.code, true);
     if (!key) return;
+    const pastes =
+      event.code === "KeyV" &&
+      event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey;
+    if (pastes && !event.repeat) {
+      pressPaste();
+      paste = {
+        timer: setTimeout(pressPaste, PASTE_EVENT_MS),
+        released: false,
+      };
+      return;
+    }
     event.preventDefault();
+    if (paste) {
+      if (event.repeat) return;
+      // Typed after it, so it must not get there first.
+      clearTimeout(paste.timer);
+      pressPaste();
+    }
     heldKeys.add(event.code);
     send("KEYE", u16(key.flags, key.code));
   };
@@ -377,12 +542,20 @@ export function connectRdpDirect({
     const key = rdpKeyEvent(event.code, false);
     if (!key) return;
     event.preventDefault();
+    if (paste && event.code === "KeyV") {
+      paste.released = true;
+      return;
+    }
     heldKeys.delete(event.code);
     send("KEYE", u16(key.flags, key.code));
   };
 
   /** A modifier held while focus leaves would otherwise stay down remotely. */
   const releaseAll = () => {
+    if (paste) {
+      clearTimeout(paste.timer);
+      paste = null;
+    }
     for (const code of heldKeys) {
       const key = rdpKeyEvent(code, false);
       if (key) send("KEYE", u16(key.flags, key.code));
@@ -405,6 +578,13 @@ export function connectRdpDirect({
   surface.addEventListener("keyup", onKeyUp);
   surface.addEventListener("blur", releaseAll);
   window.addEventListener("blur", releaseAll);
+  const onLeave = () => {
+    remoteIsNewer = false;
+  };
+  window.addEventListener("blur", onLeave);
+  surface.addEventListener("paste", onPaste);
+  surface.addEventListener("dragover", onDragOver);
+  surface.addEventListener("drop", onDrop);
 
   /* ---- size ---- */
 
@@ -465,6 +645,22 @@ export function connectRdpDirect({
           break;
         }
 
+        case "FLST": {
+          remoteIsNewer = true;
+          files.onRemoteList(frame.payload);
+          break;
+        }
+
+        case "FGOT": {
+          files.onPiece(frame.payload);
+          break;
+        }
+
+        case "FASK": {
+          void files.onAsk(frame.payload);
+          break;
+        }
+
         case "WARN": {
           // A condition the session survives. The code is stable so the UI can
           // explain it in the viewer's language.
@@ -516,8 +712,11 @@ export function connectRdpDirect({
   // An error event says nothing, and a close always follows and does.
 
   return {
+    saveFiles: () => void files.save(),
+    dismissFiles: () => files.dismiss(),
     close() {
       closed = true;
+      files.close();
       sizeObserver?.disconnect();
       if (settle !== null) clearTimeout(settle);
       releaseAll();
@@ -530,6 +729,10 @@ export function connectRdpDirect({
       surface.removeEventListener("keyup", onKeyUp);
       surface.removeEventListener("blur", releaseAll);
       window.removeEventListener("blur", releaseAll);
+      window.removeEventListener("blur", onLeave);
+      surface.removeEventListener("paste", onPaste);
+      surface.removeEventListener("dragover", onDragOver);
+      surface.removeEventListener("drop", onDrop);
       surface.removeEventListener("pointerdown", resumeAudio);
       surface.removeEventListener("keydown", resumeAudio);
       renderer.close();

@@ -118,26 +118,54 @@ interface Notice {
   key: string;
   text: string;
   action?: { label: string; run: () => void };
+  dismissLabel?: string;
+  onDismiss?: () => void;
+}
+
+/** How long a note about copied files stays when nothing more happens. */
+const FILE_NOTE_MS: Record<FileActivity["kind"], number> = {
+  available: 60_000,
+  saving: 0,
+  "save-failed": 20_000,
+  offered: 12_000,
+  sending: 15_000,
+  "not-offered": 20_000,
+};
+
+function formatBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+}
+
+function saveDocument(document_: PrintedDocument) {
+  saveFile({
+    name: document_.name,
+    data: new Blob([document_.bytes], { type: "application/pdf" }),
+  });
 }
 
 /**
- * Hands a printed document to the browser's own save dialog.
+ * Hands a file to the browser's own save dialog.
  *
- * The object URL is released on the next turn rather than immediately: the
- * click has only been queued when this returns, and revoking before the
- * browser reads it cancels the download.
+ * The object URL outlives the click by a while: the download has only been
+ * queued when this returns, and revoking before the browser has read a large
+ * one cancels it.
  */
-function saveDocument(document_: PrintedDocument) {
-  const url = URL.createObjectURL(
-    new Blob([document_.bytes], { type: "application/pdf" }),
-  );
+function saveFile(document_: SavedFile) {
+  const url = URL.createObjectURL(document_.data);
   const link = document.createElement("a");
   link.href = url;
   link.download = document_.name;
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 import {
   connectRdpDirect,
@@ -145,6 +173,7 @@ import {
   type RdpDirectHandle,
   type RdpDirectState,
 } from "./rdp-direct-client.js";
+import type { FileActivity, SavedFile } from "./rdp-files.js";
 import {
   nextRetryDelay,
   shouldRetry,
@@ -201,6 +230,7 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
     /* Documents the remote desktop printed, waiting to be saved. Kept until
        the viewer acts on them: a print that scrolls away unnoticed is a print
        that was lost, and they cannot be asked for again. */
+    const [files, setFiles] = useState<FileActivity | null>(null);
     const [printed, setPrinted] = useState<PrintedDocument[]>([]);
 
     const dismiss = useCallback(
@@ -332,6 +362,8 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
               );
             },
             onNotice: setNoticeCode,
+            onFiles: setFiles,
+            onFileSaved: saveFile,
             onPrinted: (document) =>
               setPrinted((queue) => [...queue, document]),
             onStats: (stats) => {
@@ -378,8 +410,18 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
           surface.focus();
       })();
 
-      return teardown;
+      return () => {
+        teardown();
+        setFiles(null);
+      };
     }, [numericHostId, attempt]);
+
+    useEffect(() => {
+      const stays = files ? FILE_NOTE_MS[files.kind] : 0;
+      if (!stays) return;
+      const timer = setTimeout(() => sessionRef.current?.dismissFiles(), stays);
+      return () => clearTimeout(timer);
+    }, [files]);
 
     const reconnect = useCallback(() => {
       triesRef.current = 0;
@@ -412,7 +454,62 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
 
     const failed = state === "failed" || state === "closed";
 
-    const notices = [
+    const fileNotice = (activity: FileActivity): Notice => {
+      const [first = "", second, ...rest] = activity.names;
+      const shown = second ? `${first}, ${second}` : first;
+      const names =
+        rest.length > 0
+          ? t("rdpDirect.filesMore", { names: shown, count: rest.length })
+          : shown;
+      const notice = {
+        key: "files",
+        onDismiss: () => sessionRef.current?.dismissFiles(),
+      };
+      switch (activity.kind) {
+        case "available":
+          return {
+            ...notice,
+            text: t("rdpDirect.filesAvailable", {
+              names,
+              size: formatBytes(activity.bytes),
+            }),
+            action: {
+              label: t("rdpDirect.save"),
+              run: () => sessionRef.current?.saveFiles(),
+            },
+          };
+        case "saving":
+          return {
+            ...notice,
+            text: t("rdpDirect.filesSaving", {
+              names,
+              percent: activity.percent,
+            }),
+            dismissLabel: t("rdpDirect.filesCancel"),
+          };
+        case "save-failed":
+          return {
+            ...notice,
+            text: activity.tooLarge
+              ? t("rdpDirect.filesTooLarge", { names })
+              : t("rdpDirect.filesSaveFailed", { names }),
+          };
+        case "offered":
+          return { ...notice, text: t("rdpDirect.filesOffered", { names }) };
+        case "sending":
+          return {
+            ...notice,
+            text: t("rdpDirect.filesSending", {
+              names,
+              percent: activity.percent,
+            }),
+          };
+        case "not-offered":
+          return { ...notice, text: t("rdpDirect.filesNotOffered", { names }) };
+      }
+    };
+
+    const all: (Notice | null)[] = [
       shortcutsEscape
         ? { key: "shortcuts", text: t("rdpDirect.shortcutsEscapeNotice") }
         : null,
@@ -440,7 +537,11 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
           run: () => saveDocument(document),
         },
       })),
-    ].filter((n): n is Notice => n !== null && !dismissed.has(n.key));
+    ];
+    const notices = all.filter(
+      (n): n is Notice => n !== null && !dismissed.has(n.key),
+    );
+    if (files) notices.push(fileNotice(files));
 
     return (
       <div
@@ -453,7 +554,7 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
             happened, or is about to, and is worth reading at leisure. */}
         {state === "connected" && notices.length > 0 && (
           <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10 flex flex-col gap-2 max-w-lg">
-            {notices.map(({ key, text, action }) => (
+            {notices.map(({ key, text, action, dismissLabel, onDismiss }) => (
               /* Opaque on purpose. This sits over the remote desktop, which
                  is whatever the viewer happens to be looking at -- a white
                  page behind a translucent notice is a notice nobody can
@@ -478,9 +579,9 @@ const RdpDirectApp = React.forwardRef<RdpDirectAppHandle, RdpDirectAppProps>(
                   variant="ghost"
                   size="sm"
                   className="h-6 px-2 -mt-0.5 shrink-0"
-                  onClick={() => dismiss(key)}
+                  onClick={onDismiss ?? (() => dismiss(key))}
                 >
-                  {t("rdpDirect.dismiss")}
+                  {dismissLabel ?? t("rdpDirect.dismiss")}
                 </Button>
               </div>
             ))}

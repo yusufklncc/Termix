@@ -10,20 +10,26 @@ pushes straight to `main` and opens no pull requests, so before this pipeline ex
 lint, the type-check or the ~3,900 tests between a commit and a published image — it was done by
 hand, and a release went out on the strength of someone remembering to.
 
-The [`Jenkinsfile`](../Jenkinsfile) at the repository root runs that same job, in that same order,
+The [`Jenkinsfile`](../Jenkinsfile) at the repository root runs that same job
 on every push, and publishes images when a push to `main` passes it.
 
 ## What it does
 
 | Stage   | When                                | What                                                                                                                          |
 | ------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Checks  | every branch, merge request and tag | `npm ci`, `build:sdk`, `lint`, `prettier --check`, `type-check`, `build`, `test`, `test:plugins`                              |
+| Checks  | every branch, merge request and tag | `npm ci`, `build:sdk`, then `test` beside `lint`, `prettier --check`, types, `test:plugins`; `build` last                     |
 | Publish | `main` only, after Checks           | builds the images, validates nginx inside the application image, pushes to Harbor (and Docker Hub while that is still wanted) |
 
 The order in Checks is not arbitrary: `build:sdk` has to come before anything else, because the
 core and every plugin type-check against the SDK's built output. `npm run lint` rather than
 `npx eslint`, because the script also checks that the generated dialect schemas still match
 `schema.ts`.
+
+The core tests run beside the shorter checks, which follow one another and still finish first.
+Under the agent's limits (8 CPUs) this took 149 s with a memory peak of 3.8 GB, measured
+2026-12-31. Five lanes were no faster and cost more memory. `build` stays last because it writes
+the SDK's output again, which the tests are reading; the type check is run without `npm run
+type-check` for the same reason.
 
 ## Releases
 

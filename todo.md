@@ -502,6 +502,7 @@ Kurulum: [`docs/jenkins-ci.md`](docs/jenkins-ci.md)
       22f308b7): console'a `termix-deploy`, sağlıksızsa geri alıyor
 - [ ] Dialect testleri CI'da değil — bilinçli karar (2026-10-10): şemaya
       dokunulduğunda elle koşturulacak, komutlar Faz 12 notlarında
+- [x] Jenkins Checks iki kolda çalışıyor (2026-12-31), testlab'da 149 sn
 - [ ] `npm ci` her koşuda sıfırdan 1198 paket kuruyor (~33 sn); önbellek
       kalıcı bir volume'e bağlanabilir
 
@@ -862,4 +863,5 @@ politikayı açmak istenmiyor: ekran kartsız sunucu H.264'ü kendi CPU'suyla ü
 - [x] Dosya kopyalama kapalıysa sekme bunu söylüyor (`FCAP`)
 - [x] Deneme sunucusunda 2014x1250 resim piksel piksel aynı; gerçek xrdp
       masaüstünde resim ve dosya iki yönde doğru. xrdp klasör desteklemiyor
-- [ ] Windows Gezgini ve Mac'te gerçek kullanım denenmedi
+- [x] Gerçek Windows: kullanıcı dosya kopyalamanın çalıştığını doğruladı (`rdp.53`)
+- [ ] Mac'te gerçek kullanım denenmedi

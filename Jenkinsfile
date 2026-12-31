@@ -3,9 +3,10 @@
 // Upstream's own checks only run on a pull request (.github/workflows/
 // pr-check.yml) and this fork pushes straight to main, so until now nothing
 // looked at a commit before it went into a release. The Checks stage is that
-// workflow's lint-and-build job, step for step and in its order: the order is
-// load-bearing, because everything after it type-checks against the plugin
-// SDK's built output.
+// workflow's lint-and-build job, step for step. The SDK is built first, because
+// everything after it type-checks against the SDK's output; the steps that only
+// read run side by side, and the full build, which writes that output again,
+// comes after them.
 //
 // A push to main that passes the checks is a release, the way the other
 // pipelines on this Jenkins publish, and goes live on console; one that fails
@@ -80,20 +81,42 @@ pipeline {
                 // Nothing below compiles without this: the SDK's built output
                 // is what the plugins and the core type-check against.
                 sh 'npm run build:sdk'
-                // npm run lint, not npx eslint -- the script also checks the
-                // generated dialect schemas against schema.ts, which eslint
-                // cannot see.
-                sh 'npm run lint'
-                sh 'npx prettier --check .'
-                sh 'npm run type-check'
+                /*
+                 * Two lanes since 2026-12-31: in sequence the core tests held
+                 * everything else up for nothing. Two and not five, because
+                 * the tests alone start a worker per CPU and this agent has
+                 * 16 GB; the short checks one after another still end before
+                 * the tests do, so more lanes would only cost memory.
+                 *
+                 * A lane that fails does not stop the other, so a build names
+                 * what is wrong in both.
+                 *
+                 * Neither lane may write what the other one reads. That is why
+                 * the type check is spelled out: npm run type-check builds the
+                 * SDK again first, under the feet of the tests.
+                 */
+                script {
+                    parallel(
+                        'Core tests': {
+                            // A JUnit report as well as the console one. When a
+                            // worker dies mid-run the console says only that
+                            // one file of 442 did not pass, without naming it;
+                            // the XML names every test that did run, so the
+                            // missing one can be found by what is absent.
+                            sh 'npm run test -- --reporter=default --reporter=junit --outputFile.junit=reports/core.xml'
+                        },
+                        'Lint, types, plugins': {
+                            // npm run lint, not npx eslint -- the script also
+                            // checks the generated dialect schemas against
+                            // schema.ts, which eslint cannot see.
+                            sh 'npm run lint'
+                            sh 'npx prettier --check .'
+                            sh 'npx tsc -b && node scripts/check-plugin-types.cjs'
+                            sh 'npm run test:plugins'
+                        }
+                    )
+                }
                 sh 'npm run build'
-                // A JUnit report as well as the console one. When a worker
-                // dies mid-run the console says only that one file of 442
-                // did not pass, without naming it; the XML names every test
-                // that did run, so the missing one can be found by what is
-                // absent from it.
-                sh 'npm run test -- --reporter=default --reporter=junit --outputFile.junit=reports/core.xml'
-                sh 'npm run test:plugins'
             }
             post {
                 always {

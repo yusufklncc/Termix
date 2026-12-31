@@ -71,7 +71,8 @@ publishes anything.
    all — one fewer secret to mint, store and renew. Making the project private later breaks the
    clone, and this is the line to come back to.
 
-2. **Branch sources:** add _Discover branches_. Releases no longer need _Discover tags_; the job
+2. **Branch sources:** add _Discover branches_. The job filters them by name: only `main`
+   and `integrate/*` are built, so a branch meant to try the pipeline out needs that prefix. Releases no longer need _Discover tags_; the job
    still has it, with a name filter of `v*`, `netmgr-v*`, `bridge-v*` from when they did, and
    without a build-strategy plugin Jenkins only lists the tags it finds.
 
